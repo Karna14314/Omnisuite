@@ -28,6 +28,14 @@ sealed class TxtLoadState {
     data class Error(val message: String) : TxtLoadState()
 }
 
+data class TxtSearchState(
+    val query: String = "",
+    val matches: List<IntRange> = emptyList(),
+    val currentIndex: Int = -1,
+    val caseSensitive: Boolean = false,
+    val isLoading: Boolean = false
+)
+
 @HiltViewModel
 class TxtViewerViewModel internal constructor(
     private val recentFileRepository: RecentFileRepository,
@@ -51,6 +59,18 @@ class TxtViewerViewModel internal constructor(
 
     private var currentFile: File? = null
     private var currentUri: Uri? = null
+    private var loadJob: kotlinx.coroutines.Job? = null
+    private var searchJob: kotlinx.coroutines.Job? = null
+
+    // Raw bytes of the loaded file, retained so the encoding picker can
+    // re-decode without re-opening File(fileUri) (which crashes for content://).
+    private var currentBytes: ByteArray? = null
+
+    private val _detectedEncoding = MutableStateFlow("UTF-8")
+    val detectedEncoding: StateFlow<String> = _detectedEncoding.asStateFlow()
+
+    private val _searchState = MutableStateFlow(TxtSearchState())
+    val searchState: StateFlow<TxtSearchState> = _searchState.asStateFlow()
 
     private val maxTextFileSize = 50L * 1024 * 1024
 
@@ -114,7 +134,13 @@ class TxtViewerViewModel internal constructor(
     }
 
     fun loadTextFile(filePath: String, originalUriString: String? = null) {
-        viewModelScope.launch {
+        loadJob?.cancel()
+        _searchState.value = TxtSearchState()
+        undoStack.clear()
+        redoStack.clear()
+        _canUndo.value = false
+        _canRedo.value = false
+        loadJob = viewModelScope.launch {
             _loadState.value = TxtLoadState.Loading
             withContext(Dispatchers.IO) {
                 try {
@@ -133,13 +159,21 @@ class TxtViewerViewModel internal constructor(
                         currentUri = uri
                         context?.contentResolver?.openInputStream(uri)?.use { stream ->
                             val bytes = stream.readBytes()
+                            if (bytes.size > maxTextFileSize) {
+                                _loadState.value = TxtLoadState.Error(
+                                    "File is too large to edit (${bytes.size / (1024 * 1024)} MB)."
+                                )
+                                return@withContext
+                            }
+                            currentBytes = bytes
                             val encoding = try {
                                 EncodingDetector.detectEncoding(bytes)
                             } catch (_: Throwable) {
                                 null
                             }
                             val charset = encoding?.charset ?: Charsets.UTF_8
-                            content = String(bytes, charset)
+                            _detectedEncoding.value = charset.name()
+                            content = String(bytes, charset).removePrefix("\uFEFF")
                         }
                         name = getDisplayNameFromUri(uri) ?: uri.lastPathSegment?.substringAfterLast('/') ?: "Document.txt"
                     } else {
@@ -158,8 +192,12 @@ class TxtViewerViewModel internal constructor(
                             }
                             content = try {
                                 val encoding = EncodingDetector.detectEncoding(file)
+                                _detectedEncoding.value = encoding.charset.name()
+                                currentBytes = file.readBytes()
                                 EncodingDetector.readTextWithEncoding(file, encoding.charset)
                             } catch (_: Throwable) {
+                                _detectedEncoding.value = "UTF-8"
+                                currentBytes = try { file.readBytes() } catch (_: Throwable) { null }
                                 file.bufferedReader(Charsets.UTF_8).use { it.readText() }
                             }
                         }
@@ -178,12 +216,15 @@ class TxtViewerViewModel internal constructor(
         }
     }
 
-    fun saveTextFile(content: String, encoding: String = "UTF-8") {
+    fun saveTextFile(content: String, encoding: String? = null) {
+        // Single source of truth: both Save buttons delegate here with no
+        // encoding, so they can never write different encodings for one edit.
+        val effectiveEncoding = encoding ?: _detectedEncoding.value
         viewModelScope.launch {
             val success = withContext(Dispatchers.IO) {
                 try {
                     val charset = try {
-                        java.nio.charset.Charset.forName(encoding)
+                        java.nio.charset.Charset.forName(effectiveEncoding)
                     } catch (_: Exception) {
                         Charsets.UTF_8
                     }
@@ -251,12 +292,97 @@ class TxtViewerViewModel internal constructor(
         }
     }
 
-    fun setSearchQuery(query: String, content: String) {
+    fun reloadWithEncoding(encodingName: String) {
+        val bytes = currentBytes ?: return
+        viewModelScope.launch(Dispatchers.Default) {
+            val charset = try {
+                java.nio.charset.Charset.forName(encodingName)
+            } catch (_: Exception) {
+                Charsets.UTF_8
+            }
+            val decoded = String(bytes, charset).removePrefix("\uFEFF")
+            _detectedEncoding.value = charset.name()
+            undoStack.clear()
+            redoStack.clear()
+            _canUndo.value = false
+            _canRedo.value = false
+            val name = (_loadState.value as? TxtLoadState.Success)?.fileName
+                ?: currentFile?.name ?: "Document.txt"
+            _loadState.value = TxtLoadState.Success(content = decoded, fileName = name)
+            refreshSearch()
+        }
+    }
+
+    fun setSearchQuery(query: String) {
+        val caseSensitive = _searchState.value.caseSensitive
+        _searchState.value = _searchState.value.copy(query = query, isLoading = query.isNotBlank())
+        searchJob?.cancel()
+        if (query.isBlank()) {
+            _searchState.value = TxtSearchState(caseSensitive = caseSensitive)
+            return
+        }
+        searchJob = viewModelScope.launch {
+            kotlinx.coroutines.delay(200)
+            val content = (_loadState.value as? TxtLoadState.Success)?.content ?: return@launch
+            val matches = withContext(Dispatchers.Default) {
+                computeMatches(content, query, caseSensitive)
+            }
+            if (_searchState.value.query != query) return@launch
+            _searchState.value = _searchState.value.copy(
+                matches = matches,
+                currentIndex = if (matches.isNotEmpty()) 0 else -1,
+                isLoading = false
+            )
+        }
+    }
+
+    fun setCaseSensitive(caseSensitive: Boolean) {
+        _searchState.value = _searchState.value.copy(caseSensitive = caseSensitive)
+        val q = _searchState.value.query
+        if (q.isNotBlank()) setSearchQuery(q)
+    }
+
+    fun refreshSearch() {
+        val q = _searchState.value.query
+        if (q.isNotBlank()) setSearchQuery(q)
+    }
+
+    private fun computeMatches(content: String, query: String, caseSensitive: Boolean): List<IntRange> {
+        if (query.isEmpty()) return emptyList()
+        val starts = com.karnadigital.omnisuite.core.util.TextSearchUtils.findAllMatchIndices(
+            content, query, ignoreCase = !caseSensitive
+        )
+        return starts.map { it until (it + query.length) }
     }
 
     fun nextMatch() {
+        val s = _searchState.value
+        if (s.matches.isEmpty()) return
+        _searchState.value = s.copy(currentIndex = (s.currentIndex + 1) % s.matches.size)
     }
 
     fun prevMatch() {
+        val s = _searchState.value
+        if (s.matches.isEmpty()) return
+        val prev = if (s.currentIndex > 0) s.currentIndex - 1 else s.matches.size - 1
+        _searchState.value = s.copy(currentIndex = prev)
+    }
+
+    fun replaceAll(replacement: String) {
+        val s = _searchState.value
+        val content = (_loadState.value as? TxtLoadState.Success)?.content ?: return
+        if (s.query.isEmpty() || s.matches.isEmpty()) return
+        val newContent = if (s.caseSensitive) {
+            content.replace(s.query, replacement)
+        } else {
+            content.replace(s.query, replacement, ignoreCase = true)
+        }
+        updateContent(newContent)
+        refreshSearch()
+    }
+
+    fun clearSearch() {
+        searchJob?.cancel()
+        _searchState.value = TxtSearchState(caseSensitive = _searchState.value.caseSensitive)
     }
 }

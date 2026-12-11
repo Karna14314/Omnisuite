@@ -25,6 +25,7 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -41,7 +42,7 @@ sealed class PdfLoadState {
         val fileName: String,
         val incorrectAttempt: Boolean = false
     ) : PdfLoadState()
-    data class Error(val message: String) : PdfLoadState()
+    data class Error(val message: String, val fileName: String = "") : PdfLoadState()
 }
 
 data class PageTextData(val text: String, val positions: List<TextPosition>)
@@ -72,7 +73,17 @@ class PdfViewerViewModel @Inject constructor(
 
     private var parcelFileDescriptor: ParcelFileDescriptor? = null
     private var pdfRenderer: PdfRenderer? = null
-    private val pageRatios = mutableMapOf<Int, Float>()
+    private var loadJob: Job? = null
+
+    // Snapshot state: plain mutableMap read during composition never triggered
+    // recomposition when background exact ratios arrived, leaving every page
+    // letterboxed with page-0's (or A4-guess) aspect on a white card.
+    private val _pageRatios = MutableStateFlow<Map<Int, Float>>(emptyMap())
+    val pageRatios: StateFlow<Map<Int, Float>> = _pageRatios.asStateFlow()
+
+    private fun setPageRatio(pageIndex: Int, ratio: Float) {
+        _pageRatios.value = _pageRatios.value + (pageIndex to ratio)
+    }
 
     private var sourceFilePath: String? = null
     private var activeFilePath: String? = null
@@ -129,34 +140,61 @@ class PdfViewerViewModel @Inject constructor(
      * Safely opens the local cached PDF file and reads structural metadata.
      */
     fun loadPdf(filePath: String, password: String? = null) {
-        viewModelScope.launch {
+        loadJob?.cancel()
+        loadJob = viewModelScope.launch {
             _loadState.value = PdfLoadState.Loading
+            _searchHighlightState.value = SearchHighlightState()
+            _searchResults.value = emptyList()
+            _currentMatchIndex.value = -1
+            _searchQuery.value = ""
+            _loadedAnnotations.value = emptyMap()
             withContext(Dispatchers.IO) {
                 try {
-                    closeRenderer()
-                    pageRatios.clear()
+                    closeRenderer(preservePath = filePath)
+                    _pageRatios.value = emptyMap()
 
                     val file = File(filePath)
                     if (!file.exists() || !file.isFile) {
-                        _loadState.value = PdfLoadState.Error("Cached file not found or is invalid.")
+                        _loadState.value = PdfLoadState.Error("Cached file not found or is invalid.", file.name)
                         return@withContext
                     }
 
                     sourceFilePath = filePath
-                    val renderFile = prepareRenderablePdf(file, password)
-                        ?: return@withContext
 
-                    activeFilePath = renderFile.absolutePath
-                    // Open file descriptor
-                    val pfd = ParcelFileDescriptor.open(renderFile, ParcelFileDescriptor.MODE_READ_ONLY)
+                    // Renderer-first: PdfRenderer opens most PDFs (incl. empty-user-password
+                    // ones PDFBox flags as encrypted). Only fall back to the PDFBox gate
+                    // (password prompt / unlocked copy) when the native renderer refuses.
+                    // Previously PDFBox ran first and could veto the whole document.
+                    var pfd: ParcelFileDescriptor? = null
+                    var renderer: PdfRenderer? = null
+                    var renderFile: File? = null
+                    if (password == null) {
+                        try {
+                            pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+                            renderer = PdfRenderer(pfd)
+                            renderFile = file
+                        } catch (e: Exception) {
+                            try { renderer?.close() } catch (_: Throwable) {}
+                            try { pfd?.close() } catch (_: Throwable) {}
+                            renderer = null
+                            pfd = null
+                        }
+                    }
+                    if (renderer == null) {
+                        renderFile = prepareRenderablePdf(file, password)
+                            ?: return@withContext
+                        pfd = ParcelFileDescriptor.open(renderFile, ParcelFileDescriptor.MODE_READ_ONLY)
+                        renderer = PdfRenderer(pfd)
+                    }
+
                     parcelFileDescriptor = pfd
-                    
-                    val renderer = PdfRenderer(pfd)
                     pdfRenderer = renderer
+                    activeFilePath = renderFile!!.absolutePath
 
                     val pageCount = renderer.pageCount
                     if (pageCount == 0) {
-                        _loadState.value = PdfLoadState.Error("This PDF document contains no pages.")
+                        closeRenderer()
+                        _loadState.value = PdfLoadState.Error("This PDF document contains no pages.", file.name)
                         return@withContext
                     }
 
@@ -171,9 +209,7 @@ class PdfViewerViewModel @Inject constructor(
                     } catch (e: Exception) {
                         0.707f // A4 standard ratio
                     }
-                    for (i in 0 until pageCount) {
-                        pageRatios[i] = firstPageRatio
-                    }
+                    _pageRatios.value = (0 until pageCount).associateWith { firstPageRatio }
 
                     // Emit Success immediately so viewer appears without blocking
                     _loadState.value = PdfLoadState.Success(
@@ -182,16 +218,24 @@ class PdfViewerViewModel @Inject constructor(
                     )
 
                     // Progressively read exact subsequent page ratios and annotations in background via PDFBox without touching renderer
+                    val thisRenderer = renderer
                     viewModelScope.launch(Dispatchers.IO) {
                         try {
                             PDDocument.load(renderFile).use { doc ->
+                                val computed = mutableMapOf<Int, Float>()
                                 for (i in 0 until doc.numberOfPages) {
                                     val pg = doc.getPage(i)
                                     val pageWidth = pg.mediaBox.width
                                     val pageHeight = pg.mediaBox.height
-                                    if (pageHeight > 0f) {
-                                        pageRatios[i] = pageWidth / pageHeight
+                                    val rotated = pg.rotation % 180 != 0
+                                    val w = if (rotated) pageHeight else pageWidth
+                                    val h = if (rotated) pageWidth else pageHeight
+                                    if (h > 0f) {
+                                        computed[i] = w / h
                                     }
+                                }
+                                if (pdfRenderer === thisRenderer) {
+                                    _pageRatios.value = _pageRatios.value + computed
                                 }
 
                                 val annotationsMap = mutableMapOf<Int, List<TextNoteData>>()
@@ -215,16 +259,23 @@ class PdfViewerViewModel @Inject constructor(
                                         annotationsMap[i] = noteList
                                     }
                                 }
-                                _loadedAnnotations.value = annotationsMap
+                                if (pdfRenderer === thisRenderer) {
+                                    _loadedAnnotations.value = annotationsMap
+                                }
                             }
                         } catch (e: Exception) {
                             e.printStackTrace()
                         }
                     }
 
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     e.printStackTrace()
-                    _loadState.value = PdfLoadState.Error("Failed to render PDF: ${e.localizedMessage}")
+                    closeRenderer()
+                    _loadState.value = PdfLoadState.Error(
+                        "Failed to open PDF: ${e.localizedMessage}", File(filePath).name
+                    )
                 }
             }
         }
@@ -255,7 +306,7 @@ class PdfViewerViewModel @Inject constructor(
                     e.message?.contains("decrypt", ignoreCase = true) == true) {
                     _loadState.value = PdfLoadState.PasswordRequired(file.name)
                 } else {
-                    _loadState.value = PdfLoadState.Error("Failed to render PDF: ${e.localizedMessage}")
+                    _loadState.value = PdfLoadState.Error("Failed to open PDF: ${e.localizedMessage}", file.name)
                 }
                 null
             }
@@ -273,7 +324,10 @@ class PdfViewerViewModel @Inject constructor(
             _loadState.value = PdfLoadState.PasswordRequired(file.name, incorrectAttempt = true)
             null
         } catch (e: Exception) {
-            _loadState.value = PdfLoadState.PasswordRequired(file.name, incorrectAttempt = true)
+            // Don't mask corrupt-file failures as a wrong password.
+            _loadState.value = PdfLoadState.Error(
+                "Could not unlock PDF: ${e.localizedMessage}", file.name
+            )
             null
         }
     }
@@ -294,7 +348,7 @@ class PdfViewerViewModel @Inject constructor(
      * Pre-calculated aspect ratio of a given page index to allow Compose list sizing before rendering completes.
      */
     fun getPageAspectRatio(pageIndex: Int): Float {
-        return pageRatios[pageIndex] ?: 0.707f
+        return _pageRatios.value[pageIndex] ?: 0.707f
     }
 
     /**
@@ -315,11 +369,13 @@ class PdfViewerViewModel @Inject constructor(
             synchronized(renderer) {
                 if (pageIndex < 0 || pageIndex >= renderer.pageCount) return@withContext null
                 val page = renderer.openPage(pageIndex)
-                pageRatios[pageIndex] = page.width.toFloat() / page.height.toFloat()
+                if (page.height > 0) {
+                    setPageRatio(pageIndex, page.width.toFloat() / page.height.toFloat())
+                }
                 try {
                     // Render at 1.5x scale, capped so A0/300dpi pages can't OOM.
-                    var width = (page.width * 1.5f).toInt()
-                    var height = (page.height * 1.5f).toInt()
+                    var width = (page.width * 1.5f).toInt().coerceAtLeast(1)
+                    var height = (page.height * 1.5f).toInt().coerceAtLeast(1)
                     val maxDim = 2048
                     if (width > maxDim || height > maxDim) {
                         val scale = maxDim.toFloat() / maxOf(width, height).toFloat()
@@ -338,6 +394,8 @@ class PdfViewerViewModel @Inject constructor(
                     try { page.close() } catch (_: Throwable) {}
                 }
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: OutOfMemoryError) {
             try { bitmapCache.evictAll() } catch (_: Throwable) {}
             e.printStackTrace()
@@ -543,11 +601,20 @@ class PdfViewerViewModel @Inject constructor(
         }
     }
 
-    private fun closeRenderer() {
-        try {
-            pdfRenderer?.close()
-        } catch (e: Exception) {
-            e.printStackTrace()
+    private fun closeRenderer(preservePath: String? = null) {
+        searchJob?.cancel()
+        searchJob = null
+        val rendererToClose = pdfRenderer
+        if (rendererToClose != null) {
+            // Same monitor renderPage() holds while a page is open: closing
+            // unsynchronized raced renders and produced swallowed nulls.
+            synchronized(rendererToClose) {
+                try {
+                    rendererToClose.close()
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                }
+            }
         }
         try {
             parcelFileDescriptor?.close()
@@ -560,7 +627,9 @@ class PdfViewerViewModel @Inject constructor(
         extractedTextCache.clear()
         val sourcePath = sourceFilePath
         decryptedRenderFile?.let { file ->
-            if (file.absolutePath != sourcePath && file.exists()) {
+            // preservePath: reloading the just-published annotated copy must not
+            // delete the very file that is about to be reopened.
+            if (file.absolutePath != sourcePath && file.absolutePath != preservePath && file.exists()) {
                 try { file.delete() } catch (_: Throwable) {}
             }
         }
@@ -568,7 +637,9 @@ class PdfViewerViewModel @Inject constructor(
         // Sweep any other stale unlocked_* copies (previous crash may have orphaned them).
         try {
             context.cacheDir.listFiles { f -> f.name.startsWith("unlocked_") }?.forEach {
-                if (it.absolutePath != sourcePath) try { it.delete() } catch (_: Throwable) {}
+                if (it.absolutePath != sourcePath && it.absolutePath != preservePath) {
+                    try { it.delete() } catch (_: Throwable) {}
+                }
             }
         } catch (_: Throwable) {}
     }
@@ -629,20 +700,29 @@ class PdfViewerViewModel @Inject constructor(
      */
     fun searchWithHighlights(query: String) {
         searchJob?.cancel()
-        if (query.length < 2) {
+        if (query.isBlank()) {
             _searchHighlightState.value = SearchHighlightState(query = query)
             return
         }
         searchJob = viewModelScope.launch(Dispatchers.IO) {
-            _searchHighlightState.value = _searchHighlightState.value.copy(query = query, isLoading = true)
+            // Debounce: one full-doc scan per pause, not per keystroke.
+            kotlinx.coroutines.delay(300)
+            if (!isActive) return@launch
             val matches = mutableListOf<SearchMatchRect>()
+            _searchHighlightState.value = SearchHighlightState(
+                query = query, matches = emptyList(), isLoading = true
+            )
             try {
                 val path = activeFilePath ?: return@launch
                 PDDocument.load(File(path)).use { doc ->
                 val totalPages = doc.numberOfPages
                 for (pageIndex in 0 until totalPages) {
+                    if (!isActive) return@launch
                     try {
                         val lowerQuery = query.lowercase()
+                        val mediaBox = doc.getPage(pageIndex).mediaBox
+                        val pageWidthPt = mediaBox.width.coerceAtLeast(1f)
+                        val pageHeightPt = mediaBox.height.coerceAtLeast(1f)
                         val textPositions = mutableListOf<TextPosition>()
                         val stripper = object : PDFTextStripper() {
                             override fun processTextPosition(text: TextPosition) {
@@ -667,38 +747,83 @@ class PdfViewerViewModel @Inject constructor(
                         while (true) {
                             val found = rawText.indexOf(lowerQuery, pos)
                             if (found == -1) break
-                            // Create individual match for each occurrence
-                            val matchRects = mutableListOf<RectF>()
+                            // Per-character rects in NORMALIZED page coordinates
+                            // (0..1), then merged into one rect per text line.
+                            // Normalization removes the old hardcoded 1.5x
+                            // coupling that broke highlights whenever bitmaps
+                            // were capped at 2048px.
+                            val charRects = mutableListOf<RectF>()
                             for (i in found until (found + lowerQuery.length)) {
                                 if (i < positionMap.size) {
-                                    val tpIndex = positionMap[i]
-                                    val tp = textPositions[tpIndex]
-                                    val x = tp.xDirAdj * 1.5f
-                                    val y = tp.yDirAdj * 1.5f
-                                    val w = tp.widthDirAdj * 1.5f
-                                    val h = tp.heightDir * 1.5f
-                                    matchRects.add(RectF(x, y - h, x + w, y + h * 0.2f))
+                                    val tp = textPositions[positionMap[i]]
+                                    val left = tp.xDirAdj / pageWidthPt
+                                    val widthN = tp.widthDirAdj / pageWidthPt
+                                    // PDFBox yDirAdj in pdfbox-android is already
+                                    // top-origin page space (verified on device:
+                                    // flipping put highlights at the page bottom).
+                                    val topN = (tp.yDirAdj - tp.heightDir) / pageHeightPt
+                                    val bottomN = (tp.yDirAdj + tp.heightDir * 0.2f) / pageHeightPt
+                                    charRects.add(RectF(left, topN, left + widthN, bottomN))
                                 }
                             }
-                            if (matchRects.isNotEmpty()) {
-                                matches.add(SearchMatchRect(pageIndex, matchRects))
+                            val merged = mergeLineRects(charRects)
+                            if (merged.isNotEmpty()) {
+                                matches.add(SearchMatchRect(pageIndex, merged))
                             }
                             pos = found + 1
                         }
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
                     } catch (e: Exception) {
                         // skip page
                     }
+                    // Progressive publish: highlights appear page by page instead
+                    // of only after the entire document has been scanned.
+                    if (_searchHighlightState.value.query == query) {
+                        _searchHighlightState.value = SearchHighlightState(
+                            query = query,
+                            matches = matches.toList(),
+                            currentMatchIndex = _searchHighlightState.value.currentMatchIndex
+                                .coerceIn(0, maxOf(0, matches.size - 1)),
+                            isLoading = true
+                        )
+                    }
                 }
                 } // use{} closes doc even on timeout/exception
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                return@launch
             } catch (e: Exception) {
-                // search failed
+                // search failed — published below as empty (screen shows "No matches")
             }
-            _searchHighlightState.value = SearchHighlightState(
-                query = query,
-                matches = matches,
-                isLoading = false
-            )
+            if (_searchHighlightState.value.query == query && isActive) {
+                _searchHighlightState.value = SearchHighlightState(
+                    query = query,
+                    matches = matches.toList(),
+                    isLoading = false
+                )
+            }
         }
+    }
+
+    /** Merges per-character rects that share a text line into line rects. */
+    private fun mergeLineRects(rects: List<RectF>): List<RectF> {
+        if (rects.isEmpty()) return rects
+        val sorted = rects.sortedWith(compareBy<RectF>({ it.top }, { it.left }))
+        val merged = mutableListOf<RectF>()
+        for (r in sorted) {
+            val last = merged.lastOrNull()
+            if (last != null && kotlin.math.abs(last.top - r.top) < 0.01f &&
+                kotlin.math.abs(last.bottom - r.bottom) < 0.01f
+            ) {
+                merged[merged.lastIndex] = RectF(
+                    minOf(last.left, r.left), last.top,
+                    maxOf(last.right, r.right), last.bottom
+                )
+            } else {
+                merged.add(RectF(r))
+            }
+        }
+        return merged
     }
 
     fun stopHighlightSearch() {

@@ -15,6 +15,8 @@ import com.karnadigital.omnisuite.core.model.RecentFile
 import com.karnadigital.omnisuite.core.repository.RecentFileRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -238,6 +240,8 @@ class PptxViewerViewModel @Inject constructor(
 
     private val _currentMatchIndex = MutableStateFlow(-1)
     val currentMatchIndex: StateFlow<Int> = _currentMatchIndex.asStateFlow()
+
+    private var searchJob: Job? = null
 
     /**
      * XSLFShape.getXmlObject() is public final; graphic-frame subclasses such as
@@ -3946,21 +3950,32 @@ class PptxViewerViewModel @Inject constructor(
 
     fun setSearchQuery(query: String) {
         _searchQuery.value = query
+        searchJob?.cancel()
         if (query.isBlank()) {
             _searchResults.value = emptyList()
             _currentMatchIndex.value = -1
             return
         }
-        // Search the already-loaded in-memory presentation instead of re-parsing the file.
-        val presentation = (_loadState.value as? PptxLoadState.Success)?.presentation
-        if (presentation == null) {
-            _searchResults.value = emptyList()
-            _currentMatchIndex.value = -1
-            return
+        // Off the main thread + debounced. Previously this scanned synchronously
+        // on the caller (main) thread per keystroke, and silently returned empty
+        // forever if typed before load finished (the screen re-runs the search
+        // after load completes now).
+        searchJob = viewModelScope.launch {
+            delay(250)
+            val presentation = (_loadState.value as? PptxLoadState.Success)?.presentation
+                ?: return@launch
+            val results = withContext(Dispatchers.Default) {
+                PptxSearchEngine.search(presentation, query)
+            }
+            if (_searchQuery.value != query) return@launch
+            _searchResults.value = results
+            _currentMatchIndex.value = if (results.isNotEmpty()) 0 else -1
         }
-        val results = PptxSearchEngine.search(presentation, query)
-        _searchResults.value = results
-        _currentMatchIndex.value = if (results.isNotEmpty()) 0 else -1
+    }
+
+    fun refreshSearch() {
+        val q = _searchQuery.value
+        if (q.isNotBlank()) setSearchQuery(q)
     }
 
     fun nextMatch() {

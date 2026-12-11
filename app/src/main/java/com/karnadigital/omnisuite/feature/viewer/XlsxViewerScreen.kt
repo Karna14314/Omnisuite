@@ -99,7 +99,13 @@ fun XlsxViewerScreen(
     val searchResults by viewModel.searchResults.collectAsState()
     val currentMatchIndex by viewModel.currentMatchIndex.collectAsState()
     var searchExpanded by remember { mutableStateOf(false) }
-    val lazyListState = rememberLazyListState()
+    // Owned here (not inside the grid) so search jumps can drive the native
+    // grid's scroll. Previously the grid used internal states the search
+    // effect could never reach, so native-mode jumps were no-ops.
+    val nativeGridListState = rememberLazyListState()
+    val nativeGridHScrollState = rememberScrollState()
+    var xlsxWebViewFailed by remember(fileUri) { mutableStateOf(false) }
+    val density = androidx.compose.ui.platform.LocalDensity.current
 
     var activeSheetIndex by remember { mutableStateOf(0) }
     val horizontalScrollState = rememberScrollState()
@@ -127,36 +133,52 @@ fun XlsxViewerScreen(
         mutableStateOf(initialVal)
     }
 
-    LaunchedEffect(currentMatchIndex) {
-        if (currentMatchIndex >= 0 && currentMatchIndex < searchResults.size) {
-            val match = searchResults[currentMatchIndex]
-            activeSheetIndex = match.pageIndex
-            val parts = match.extraData?.split(",")
-            if (parts != null && parts.size == 2) {
-                val r = parts[0].toInt()
-                val c = parts[1].toInt()
-                selectedCell = CellCoords(r, c)
-                lazyListState.animateScrollToItem(r + 1)
-                // WebView path (native tab bar hidden inside it): move its grid
-                // to the match's sheet/cell. No-op when the native grid is shown.
-                webViewRef?.evaluateJavascript("jumpToCell(${match.pageIndex}, $r, $c)", null)
+    // Single jump effect: updates sheet/selection for both renderers, scrolls
+    // the native grid when it is the visible path, and lets SpreadsheetWebView
+    // drive its JS grid via applySearch (absolute sheet/row/col).
+    LaunchedEffect(currentMatchIndex, searchResults) {
+        if (currentMatchIndex < 0 || currentMatchIndex >= searchResults.size) return@LaunchedEffect
+        val match = searchResults[currentMatchIndex]
+        activeSheetIndex = match.pageIndex
+        val parts = match.extraData?.split(",")?.mapNotNull { it.toIntOrNull() }
+        if (parts == null || parts.size != 2) return@LaunchedEffect
+        val r = parts[0]
+        val c = parts[1]
+        selectedCell = CellCoords(r, c)
+        val success = state as? XlsxLoadState.Success
+        val useNativeGrid = success?.xlsxBase64 == null ||
+            (success?.xlsxBase64?.length ?: 0) >= 8_000_000 || xlsxWebViewFailed
+        if (useNativeGrid) {
+            val sheet = success?.workbook?.sheets?.getOrNull(match.pageIndex)
+            nativeGridListState.animateScrollToItem(r)
+            if (sheet != null) {
+                val offsetDp = 44f + (0 until c).sumOf {
+                    (sheet.columnWidthsDp.getOrNull(it) ?: 80f).toDouble()
+                }.toFloat()
+                val offsetPx = with(density) { offsetDp.dp.toPx() }.toInt()
+                nativeGridHScrollState.animateScrollTo(offsetPx)
             }
         }
     }
 
+    // Keep search results in sync with edits (results come from the model now).
+    LaunchedEffect((state as? XlsxLoadState.Success)?.workbook) {
+        if (searchQuery.isNotBlank()) viewModel.refreshSearch()
+    }
+
     // Infinite vertical scroll: load more rows when close to bottom (within 15 rows)
-    LaunchedEffect(lazyListState.firstVisibleItemIndex, lazyListState.layoutInfo.totalItemsCount) {
-        val lastVisible = lazyListState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-        val total = lazyListState.layoutInfo.totalItemsCount
+    LaunchedEffect(nativeGridListState.firstVisibleItemIndex, nativeGridListState.layoutInfo.totalItemsCount) {
+        val lastVisible = nativeGridListState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+        val total = nativeGridListState.layoutInfo.totalItemsCount
         if (total > 0 && lastVisible >= total - 15) {
             viewModel.addMoreEmptyRows(activeSheetIndex, 50)
         }
     }
 
     // Infinite horizontal scroll: load more columns when close to right edge (within 300px)
-    LaunchedEffect(horizontalScrollState.value, horizontalScrollState.maxValue) {
-        val maxScroll = horizontalScrollState.maxValue
-        if (maxScroll > 0 && horizontalScrollState.value >= maxScroll - 300) {
+    LaunchedEffect(nativeGridHScrollState.value, nativeGridHScrollState.maxValue) {
+        val maxScroll = nativeGridHScrollState.maxValue
+        if (maxScroll > 0 && nativeGridHScrollState.value >= maxScroll - 300) {
             viewModel.addMoreEmptyCols(activeSheetIndex, 10)
         }
     }
@@ -458,17 +480,23 @@ fun XlsxViewerScreen(
                             // Oversized payloads route to the native grid: SpreadsheetWebView
                             // skips evaluateJavascript at/above the Binder/JS-literal ceiling,
                             // so handing it such a payload would stall on its loading state.
-                            if (currentState.xlsxBase64 != null && currentState.xlsxBase64.length < 8_000_000) {
+                            if (currentState.xlsxBase64 != null && currentState.xlsxBase64.length < 8_000_000 && !xlsxWebViewFailed) {
                                 // Save scroll position before recomposition
                                 webViewRef?.let { wv ->
                                     webViewScrollX = wv.scrollX
                                     webViewScrollY = wv.scrollY
                                 }
+                                val currentMatch = searchResults.getOrNull(currentMatchIndex)
+                                val matchParts = currentMatch?.extraData?.split(",")?.mapNotNull { it.toIntOrNull() }
                                 SpreadsheetWebView(
                                     xlsxBase64 = currentState.xlsxBase64,
                                     workbook = currentState.workbook,
                                     searchQuery = searchQuery,
                                     currentMatchIndex = currentMatchIndex,
+                                    searchSheetIndex = currentMatch?.pageIndex ?: -1,
+                                    searchRow = matchParts?.getOrNull(0) ?: -1,
+                                    searchCol = matchParts?.getOrNull(1) ?: -1,
+                                    onRenderFailed = { xlsxWebViewFailed = true },
                                     onCellSelected = { sheetIdx, r, c, text, formula ->
                                         activeSheetIndex = sheetIdx
                                         selectedCell = CellCoords(r, c)
@@ -510,10 +538,28 @@ fun XlsxViewerScreen(
                                     (currentState.workbook.sheets.size - 1).coerceAtLeast(0)
                                 )
                                 val currentSheet = currentState.workbook.sheets.getOrNull(safeSheetIndex)
+                                val matchCells = remember(searchResults, activeSheetIndex) {
+                                    searchResults.filter { it.pageIndex == activeSheetIndex }
+                                        .mapNotNull { m ->
+                                            val p = m.extraData?.split(",")?.mapNotNull { it.toIntOrNull() }
+                                            if (p != null && p.size == 2) p[0] to p[1] else null
+                                        }.toSet()
+                                }
+                                val currentMatchCell = remember(searchResults, currentMatchIndex, activeSheetIndex) {
+                                    val m = searchResults.getOrNull(currentMatchIndex)
+                                    if (m != null && m.pageIndex == activeSheetIndex) {
+                                        val p = m.extraData?.split(",")?.mapNotNull { it.toIntOrNull() }
+                                        if (p != null && p.size == 2) p[0] to p[1] else null
+                                    } else null
+                                }
                                 if (currentSheet != null) {
                                     NativeSpreadsheetGrid(
                                         sheet = currentSheet,
                                         selectedCell = selectedCell,
+                                        listState = nativeGridListState,
+                                        hScrollState = nativeGridHScrollState,
+                                        searchMatchCells = matchCells,
+                                        currentMatchCell = currentMatchCell,
                                         onCellSelected = { r, c, cellData ->
                                             selectedCell = CellCoords(r, c)
                                             selectedCellData = cellData
@@ -2030,6 +2076,10 @@ fun SpreadsheetWebView(
     workbook: ExcelWorkbook? = null,
     searchQuery: String,
     currentMatchIndex: Int,
+    searchSheetIndex: Int = -1,
+    searchRow: Int = -1,
+    searchCol: Int = -1,
+    onRenderFailed: () -> Unit = {},
     onCellSelected: (sheetIndex: Int, row: Int, col: Int, text: String, formula: String) -> Unit,
     onCellEdited: (sheetIndex: Int, row: Int, col: Int, newValue: String) -> Unit,
     onSheetChanged: (sheetIndex: Int) -> Unit,
@@ -2150,26 +2200,22 @@ fun SpreadsheetWebView(
         }
     }
 
-    LaunchedEffect(searchQuery, isPageLoaded) {
-        if (isPageLoaded && webViewInstance != null) {
+    // Absolute search sync: one call rebuilds matches on the match's sheet and
+    // activates the exact cell. (Old sign-of-delta next/prev desynced on new
+    // queries and wrap-around; the screen-level jumpToCell also double-drove.)
+    LaunchedEffect(searchQuery, currentMatchIndex, searchSheetIndex, searchRow, searchCol, isPageLoaded) {
+        if (!isPageLoaded || webViewInstance == null) return@LaunchedEffect
+        if (searchQuery.isBlank()) {
+            webViewInstance?.evaluateJavascript("searchSpreadsheet('')", null)
+        } else {
             val escaped = searchQuery
                 .replace("\\", "\\\\")
                 .replace("'", "\\'")
                 .replace("\n", " ")
                 .replace("\r", "")
-            webViewInstance?.evaluateJavascript("searchSpreadsheet('$escaped')", null)
-        }
-    }
-
-    var lastMatchIndex by remember { mutableIntStateOf(-1) }
-    LaunchedEffect(currentMatchIndex, isPageLoaded) {
-        if (isPageLoaded && webViewInstance != null && currentMatchIndex != lastMatchIndex) {
-            if (currentMatchIndex > lastMatchIndex) {
-                webViewInstance?.evaluateJavascript("nextSearchMatch()", null)
-            } else if (currentMatchIndex < lastMatchIndex && currentMatchIndex >= 0) {
-                webViewInstance?.evaluateJavascript("prevSearchMatch()", null)
-            }
-            lastMatchIndex = currentMatchIndex
+            webViewInstance?.evaluateJavascript(
+                "applySearch('$escaped', $searchSheetIndex, $searchRow, $searchCol)", null
+            )
         }
     }
 
@@ -2217,6 +2263,11 @@ fun SpreadsheetWebView(
 
                     @JavascriptInterface
                     fun onRenderComplete(sheetCount: Int) {}
+
+                    @JavascriptInterface
+                    fun onRenderError(message: String?) {
+                        post { onRenderFailed() }
+                    }
                 }, "AndroidBridge")
 
                 webViewClient = object : WebViewClient() {
@@ -2245,11 +2296,16 @@ fun SpreadsheetWebView(
                         isPageLoaded = true
                         webViewInstance = this@apply
                         onWebViewReady(this@apply)
-                        if (workbookJson != null) {
-                            val escaped = workbookJson.replace("\\", "\\\\").replace("'", "\\'")
-                            evaluateJavascript("renderSpreadsheetData('$escaped', '$xlsxBase64')", null)
-                        } else if (xlsxBase64 != null && xlsxBase64.length < 8_000_000) {
-                            evaluateJavascript("renderSpreadsheetBase64('$xlsxBase64')", null)
+                    }
+
+                    override fun onReceivedError(
+                        view: WebView?,
+                        request: android.webkit.WebResourceRequest?,
+                        error: android.webkit.WebResourceError?
+                    ) {
+                        super.onReceivedError(view, request, error)
+                        if (request?.isForMainFrame == true) {
+                            onRenderFailed()
                         }
                     }
                 }
@@ -2280,10 +2336,13 @@ fun NativeSpreadsheetGrid(
     sheet: ExcelSheet,
     selectedCell: CellCoords?,
     onCellSelected: (rowIndex: Int, colIndex: Int, cellData: CellData) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    listState: androidx.compose.foundation.lazy.LazyListState = rememberLazyListState(),
+    hScrollState: androidx.compose.foundation.ScrollState = rememberScrollState(),
+    searchMatchCells: Set<Pair<Int, Int>> = emptySet(),
+    currentMatchCell: Pair<Int, Int>? = null
 ) {
-    val hScrollState = rememberScrollState()
-    val vLazyListState = rememberLazyListState()
+    val vLazyListState = listState
     val numCols = sheet.columnWidthsDp.size.coerceAtLeast(sheet.rows.maxOfOrNull { it.size } ?: 0)
     val defaultColWidth = 80.dp
 
@@ -2373,6 +2432,9 @@ fun NativeSpreadsheetGrid(
                             }
 
                             val isSelected = selectedCell?.rowIndex == rowIndex && selectedCell?.colIndex == colIndex
+                            val isCurrentMatch = currentMatchCell != null &&
+                                currentMatchCell.first == rowIndex && currentMatchCell.second == colIndex
+                            val isAnyMatch = (rowIndex to colIndex) in searchMatchCells
                             val cellWidth = if (cell != null && cell.mergeColSpan > 1) {
                                 (0 until cell.mergeColSpan).fold(0.dp) { acc, offset ->
                                     acc + (sheet.columnWidthsDp.getOrNull(colIndex + offset)?.dp ?: defaultColWidth)
@@ -2381,16 +2443,18 @@ fun NativeSpreadsheetGrid(
                                 colWidth
                             }
 
-                            val cellBg = if (isSelected) {
-                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f)
-                            } else if (cell?.colorHex != null) {
-                                try {
-                                    Color(android.graphics.Color.parseColor(cell.colorHex))
-                                } catch (e: Exception) {
-                                    Color.Transparent
+                            val cellBg = when {
+                                isCurrentMatch -> Color(0xFFFF8C00).copy(alpha = 0.55f)
+                                isSelected -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f)
+                                isAnyMatch -> Color.Yellow.copy(alpha = 0.45f)
+                                cell?.colorHex != null -> {
+                                    try {
+                                        Color(android.graphics.Color.parseColor(cell.colorHex))
+                                    } catch (e: Exception) {
+                                        Color.Transparent
+                                    }
                                 }
-                            } else {
-                                Color.Transparent
+                                else -> Color.Transparent
                             }
 
                             Box(

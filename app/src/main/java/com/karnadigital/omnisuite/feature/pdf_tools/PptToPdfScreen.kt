@@ -36,9 +36,20 @@ import kotlinx.coroutines.withContext
 fun PptToPdfScreen(
     viewModel: PdfToolsViewModel = hiltViewModel(),
     onNavigateBack: () -> Unit,
-    onOpenFile: (String) -> Unit
+    onOpenFile: (String) -> Unit,
+    initialFileUri: String? = null
 ) {
     val context = LocalContext.current
+
+    // Arriving from the PPTX viewer ("Convert to PDF") pre-selects its file
+    // instead of dropping the user on an empty picker.
+    LaunchedEffect(initialFileUri) {
+        val uriString = initialFileUri?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
+        try {
+            viewModel.pptInputUri = android.net.Uri.parse(uriString)
+        } catch (_: Exception) {
+        }
+    }
     var previewBitmap by remember(viewModel.successUri) { mutableStateOf<Bitmap?>(null) }
 
     LaunchedEffect(viewModel.successUri) {

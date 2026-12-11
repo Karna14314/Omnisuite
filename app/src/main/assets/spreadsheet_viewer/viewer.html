@@ -746,6 +746,9 @@
                 document.getElementById('error').style.display = 'block';
                 document.getElementById('error').textContent = 'Spreadsheet render error: ' + e.message;
                 console.error('Spreadsheet error:', e);
+                if (window.AndroidBridge) {
+                    window.AndroidBridge.onRenderError(e.message);
+                }
             }
         }
 
@@ -1146,6 +1149,46 @@
             return searchMatches.length;
         }
 
+        /**
+         * Absolute search sync driven by Kotlin: switch to the match's sheet,
+         * rebuild current-sheet matches, then activate the exact (r,c).
+         * Replaces the old delta heuristic (next/prev by index sign) which
+         * desynced on new queries and wrap-around.
+         */
+        function applySearch(query, sIdx, r, c) {
+            var switched = false;
+            if (sIdx !== undefined && sIdx !== null && sIdx !== currentSheetIndex) {
+                switchToSheetFromNative(sIdx);
+                switched = true;
+            }
+            var doSearch = function() {
+                searchSpreadsheet(query);
+                if (r !== undefined && r !== null) {
+                    for (var i = 0; i < searchMatches.length; i++) {
+                        if (searchMatches[i].r === r && searchMatches[i].c === c) {
+                            highlightSearchMatch(i);
+                            return i;
+                        }
+                    }
+                }
+                return searchMatches.length > 0 ? 0 : -1;
+            };
+            if (switched) {
+                // The bottom-bar tab click switches sheets asynchronously in
+                // x-spreadsheet; highlighting immediately lands the selector
+                // on A1 (observed on device). Defer until the switch settles,
+                // then re-apply once more in case the first pass raced it.
+                setTimeout(function() {
+                    var idx = doSearch();
+                    if (idx >= 0) {
+                        setTimeout(function() { highlightSearchMatch(idx); }, 350);
+                    }
+                }, 150);
+                return -1;
+            }
+            return doSearch();
+        }
+
         function highlightSearchMatch(index) {
             if (!xs || index < 0 || index >= searchMatches.length) return;
             var match = searchMatches[index];
@@ -1176,10 +1219,10 @@
                 if (xs.sheet.table) xs.sheet.table.render();
             }
 
-            if (window.AndroidBridge) {
-                var cell = d ? d.rows.getCell(match.r, match.c) : null;
-                window.AndroidBridge.onCellSelected(currentSheetIndex, match.r, match.c, cell ? (cell.text || '') : '', cell && cell.f ? cell.f : '');
-            }
+            // Deliberately no AndroidBridge.onCellSelected here: search
+            // navigation is not a user cell tap — that callback opens the
+            // Edit-Cell sheet on every next/prev. Kotlin already mirrors the
+            // selected cell from the match coordinates.
         }
 
         function nextSearchMatch() {

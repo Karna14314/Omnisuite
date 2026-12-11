@@ -103,6 +103,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
+import com.karnadigital.omnisuite.core.engine.SearchResult
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.SpeakerNotes
@@ -112,6 +113,17 @@ import androidx.compose.material.icons.filled.ViewStream
 
 enum class PptxViewMode {
     CONTINUOUS, PAGER, GRID, SLIDESHOW
+}
+
+/** Parses PptxSearchEngine extraData "slideIndex:label:charStart:charEndInclusive". */
+private fun parsePptxMatchExtra(extraData: String?): Triple<String, Int, Int>? {
+    if (extraData == null) return null
+    val tokens = extraData.split(":")
+    if (tokens.size < 4) return null
+    val end = tokens.last().toIntOrNull() ?: return null
+    val start = tokens[tokens.size - 2].toIntOrNull() ?: return null
+    val label = tokens.subList(1, tokens.size - 2).joinToString(":")
+    return Triple(label, start, end - 1)
 }
 
 private fun safeParseColor(colorHex: String?, fallback: Color): Color {
@@ -191,12 +203,31 @@ fun PptxViewerScreen(
         (state as? PptxLoadState.Success)?.presentation?.slides?.size ?: 0 
     })
 
+    // Owned here so search jumps can scroll the CONTINUOUS list (previously
+    // its listState was private inside ContinuousSlideView and jumps only
+    // animated the uncomposed pager — a no-op in the default mode).
+    val continuousListState = rememberLazyListState()
+
     val currentSlideIndex = if (viewMode == PptxViewMode.PAGER) pagerState.currentPage else (activeIndexToEdit ?: pagerState.currentPage)
 
-    LaunchedEffect(currentMatchIndex) {
-        if (currentMatchIndex >= 0 && currentMatchIndex < searchResults.size) {
-            val match = searchResults[currentMatchIndex]
-            pagerState.animateScrollToPage(match.pageIndex)
+    LaunchedEffect(currentMatchIndex, searchResults, searchQuery) {
+        if (currentMatchIndex < 0 || currentMatchIndex >= searchResults.size) return@LaunchedEffect
+        val match = searchResults[currentMatchIndex]
+        when (viewMode) {
+            PptxViewMode.CONTINUOUS -> continuousListState.animateScrollToItem(match.pageIndex)
+            PptxViewMode.GRID -> {
+                viewMode = PptxViewMode.PAGER
+                pagerState.animateScrollToPage(match.pageIndex)
+            }
+            else -> pagerState.animateScrollToPage(match.pageIndex)
+        }
+    }
+
+    // Re-run search after load/edits replace the presentation (results go
+    // stale otherwise; also covers typing before load finished).
+    LaunchedEffect(state) {
+        if (state is PptxLoadState.Success && searchQuery.isNotBlank()) {
+            viewModel.refreshSearch()
         }
     }
 
@@ -480,7 +511,7 @@ fun PptxViewerScreen(
                                         text = { Text("Convert to PDF") },
                                         onClick = {
                                             showMenu = false
-                                            onToolAction(ViewerTool.Navigate(com.karnadigital.omnisuite.ui.navigation.Screen.PptToPdf.route))
+                                            onToolAction(ViewerTool.Navigate(com.karnadigital.omnisuite.ui.navigation.Screen.PptToPdf.createRoute(fileUri)))
                                         },
                                         leadingIcon = { Icon(Icons.Default.PictureAsPdf, contentDescription = null) }
                                     )
@@ -1299,9 +1330,15 @@ fun PptxViewerScreen(
                                         contentAlignment = Alignment.Center
                                     ) {
                                         ZoomableBox(modifier = Modifier.fillMaxWidth()) {
+                                            val curMatch = searchResults.getOrNull(currentMatchIndex)
+                                                ?.takeIf { it.pageIndex == pageIndex }
+                                            val parsed = parsePptxMatchExtra(curMatch?.extraData)
                                             SlideCardItem(
                                                 slide = slide,
                                                 isEditMode = false,
+                                                searchQuery = searchQuery,
+                                                currentMatchShapeId = parsed?.first,
+                                                currentMatchRange = parsed?.let { it.second..it.third },
                                                 onTextBlockClick = { _, _, _ -> }
                                             )
                                         }
@@ -1345,6 +1382,10 @@ fun PptxViewerScreen(
                                 isEditMode = isEditMode,
                                 selectedShapeId = selectedShapeId,
                                 selectedImageId = selectedImageId,
+                                continuousListState = continuousListState,
+                                searchQuery = searchQuery,
+                                searchResults = searchResults,
+                                currentMatchIndex = currentMatchIndex,
                                 onVisibleSlideChange = { idx ->
                                     if (selectedShapeId == null && selectedImageId == null) {
                                         activeIndexToEdit = idx
@@ -1466,9 +1507,15 @@ fun PptxViewerScreen(
                                         ZoomableBox(
                                             modifier = Modifier.fillMaxSize()
                                         ) {
+                                            val curMatch = searchResults.getOrNull(currentMatchIndex)
+                                                ?.takeIf { it.pageIndex == pageIndex }
+                                            val parsed = parsePptxMatchExtra(curMatch?.extraData)
                                             SlideCardItem(
                                                 slide = slide,
                                                 isEditMode = isEditMode,
+                                                searchQuery = searchQuery,
+                                                currentMatchShapeId = parsed?.first,
+                                                currentMatchRange = parsed?.let { it.second..it.third },
                                                 selectedShapeId = selectedShapeId,
                                                 selectedImageId = selectedImageId,
                                                 onTextBlockClick = { textBlock, isTitle, blockIdx ->
@@ -2108,6 +2155,10 @@ fun ContinuousSlideView(
     isEditMode: Boolean,
     selectedShapeId: String? = null,
     selectedImageId: String? = null,
+    continuousListState: androidx.compose.foundation.lazy.LazyListState = rememberLazyListState(),
+    searchQuery: String = "",
+    searchResults: List<SearchResult> = emptyList(),
+    currentMatchIndex: Int = -1,
     onVisibleSlideChange: (Int) -> Unit = {},
     onTextBlockClick: (slideIndex: Int, PptxTextShape, isTitle: Boolean, blockIndex: Int) -> Unit,
     onImageClick: ((slideIndex: Int, PptxImage) -> Unit)? = null,
@@ -2115,7 +2166,7 @@ fun ContinuousSlideView(
     onImageMove: ((slideIndex: Int, imageId: String, deltaXFrac: Float, deltaYFrac: Float) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
-    val listState = rememberLazyListState()
+    val listState = continuousListState
     val firstVisible = remember { derivedStateOf { listState.firstVisibleItemIndex } }
     LaunchedEffect(firstVisible.value) {
         if (firstVisible.value in presentation.slides.indices) {
@@ -2139,9 +2190,15 @@ fun ContinuousSlideView(
                     Box(
                         modifier = Modifier.fillMaxWidth()
                     ) {
+                        val curMatch = searchResults.getOrNull(currentMatchIndex)
+                            ?.takeIf { it.pageIndex == index }
+                        val parsed = parsePptxMatchExtra(curMatch?.extraData)
                         SlideCardItem(
                             slide = slide,
                             isEditMode = isEditMode,
+                            searchQuery = searchQuery,
+                            currentMatchShapeId = parsed?.first,
+                            currentMatchRange = parsed?.let { it.second..it.third },
                             selectedShapeId = selectedShapeId,
                             selectedImageId = selectedImageId,
                             onTextBlockClick = { textBlock, isTitle, blockIdx ->
@@ -2205,6 +2262,9 @@ fun SlideCardItem(
     isEditMode: Boolean = false,
     selectedShapeId: String? = null,
     selectedImageId: String? = null,
+    searchQuery: String = "",
+    currentMatchShapeId: String? = null,
+    currentMatchRange: IntRange? = null,
     onTextBlockClick: (PptxTextShape, isTitle: Boolean, blockIndex: Int) -> Unit,
     onImageClick: ((PptxImage) -> Unit)? = null,
     onShapeMove: ((shapeId: String, deltaXFrac: Float, deltaYFrac: Float) -> Unit)? = null,
@@ -2395,6 +2455,8 @@ fun SlideCardItem(
                                 isTitle = element.isTitle,
                                 isEditMode = isEditMode,
                                 isSelected = isSelected,
+                                searchQuery = searchQuery,
+                                currentMatchRange = if (element.shape.id == currentMatchShapeId) currentMatchRange else null,
                                 onClick = { onTextBlockClick(element.shape, element.isTitle, element.index) }
                             )
                         }
@@ -2658,6 +2720,8 @@ fun TextShapeItem(
     isTitle: Boolean,
     isEditMode: Boolean,
     isSelected: Boolean = false,
+    searchQuery: String = "",
+    currentMatchRange: IntRange? = null,
     onClick: () -> Unit
 ) {
     val shapeGeom = shape.shapeGeometry
@@ -2766,7 +2830,25 @@ fun TextShapeItem(
     }
 
     // Build the annotated string for a paragraph at a given scale.
+    // Search highlighting: yellow for every occurrence in this shape, orange
+    // for the current one (ranges are shape-fullText offsets: paragraphs
+    // joined by "\n"). Bullet-marker stripping on run 0 can shift offsets by
+    // a few chars — acceptable approximation.
+    val paraOffsets = remember(shape) {
+        val offsets = mutableListOf<Int>()
+        var acc = 0
+        shape.paragraphs.forEach { p ->
+            offsets.add(acc)
+            acc += p.fullText.length + 1
+        }
+        offsets
+    }
+
     fun buildAnnotated(pl: ParagraphLayout, scale: Float): AnnotatedString = buildAnnotatedString {
+        val plIndex = paraLayouts.indexOf(pl).coerceAtLeast(0)
+        val paraBase = paraOffsets.getOrElse(plIndex) { 0 }
+        val buildStart = length
+        val builtSb = StringBuilder()
         pl.paragraph.runs.forEachIndexed { rIdx, run ->
             var text = run.text
             if (rIdx == 0 && pl.markerText.isNotBlank()) {
@@ -2789,6 +2871,27 @@ fun TextShapeItem(
                 )
             ) {
                 append(text)
+                builtSb.append(text)
+            }
+        }
+        if (searchQuery.isNotEmpty()) {
+            val builtText = builtSb.toString()
+            var idx = builtText.indexOf(searchQuery, ignoreCase = true)
+            while (idx >= 0) {
+                val globalStart = paraBase + idx
+                val globalEnd = globalStart + searchQuery.length
+                val isCurrent = currentMatchRange != null &&
+                    globalStart < currentMatchRange.last + 1 &&
+                    globalEnd > currentMatchRange.first
+                addStyle(
+                    SpanStyle(
+                        background = if (isCurrent) Color(0xFFFF8C00) else Color.Yellow,
+                        color = Color.Black
+                    ),
+                    buildStart + idx,
+                    buildStart + idx + searchQuery.length
+                )
+                idx = builtText.indexOf(searchQuery, idx + searchQuery.length, ignoreCase = true)
             }
         }
     }

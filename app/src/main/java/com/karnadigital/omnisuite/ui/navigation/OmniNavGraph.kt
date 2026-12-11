@@ -44,7 +44,7 @@ fun OmniNavGraph(
                         is NavigationEvent.NavigateToPdfSplit -> navController.navigate(Screen.PdfSplit.route)
                         is NavigationEvent.NavigateToPdfLock -> navController.navigate(Screen.PdfLock.route)
                         is NavigationEvent.NavigateToDocToPdf -> navController.navigate(Screen.DocToPdf.route)
-                        is NavigationEvent.NavigateToPptToPdf -> navController.navigate(Screen.PptToPdf.route)
+                        is NavigationEvent.NavigateToPptToPdf -> navController.navigate(Screen.PptToPdf.createRoute())
                         is NavigationEvent.NavigateToScanToPdf -> navController.navigate(Screen.ScanToPdf.route)
                         is NavigationEvent.NavigateToPdfToImages -> navController.navigate(Screen.PdfToImages.route)
                         is NavigationEvent.NavigateToOcr -> navController.navigate(Screen.Ocr.route)
@@ -276,8 +276,19 @@ fun OmniNavGraph(
         }
 
         // 7e. Standalone PowerPoint to PDF Converter Screen
-        composable(route = Screen.PptToPdf.route) {
+        composable(
+            route = Screen.PptToPdf.route,
+            arguments = listOf(
+                navArgument("fileUri") {
+                    type = NavType.StringType
+                    nullable = true
+                    defaultValue = null
+                }
+            )
+        ) { backStackEntry ->
+            val fileUri = backStackEntry.arguments?.getString("fileUri")
             PptToPdfScreen(
+                initialFileUri = fileUri,
                 onNavigateBack = {
                     navController.popBackStack()
                 },

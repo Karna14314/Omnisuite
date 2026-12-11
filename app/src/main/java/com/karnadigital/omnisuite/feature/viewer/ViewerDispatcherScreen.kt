@@ -24,6 +24,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import androidx.hilt.navigation.compose.hiltViewModel
 import com.karnadigital.omnisuite.feature.home.HomeScreenViewModel
+import com.karnadigital.omnisuite.ui.navigation.Screen
 
 sealed class DispatcherState {
     object Loading : DispatcherState()
@@ -155,7 +156,12 @@ fun ViewerDispatcherScreen(
             } else {
                 val pathToCheck = parsedUri.path ?: resolvedUri
                 val directFile = File(pathToCheck)
-                if (directFile.exists() && directFile.isFile && directFile.length() > 0) {
+                if (directFile.exists() && directFile.isFile && directFile.length() > 0 && !directFile.canRead()) {
+                    state = DispatcherState.Error(
+                        "Permission Denied: This file was shared without read access, so OmniSuite cannot open it. " +
+                            "Please open it from the file picker instead."
+                    )
+                } else if (directFile.exists() && directFile.isFile && directFile.length() > 0) {
                     val fileType = determineFileType(context, resolvedUri, directFile)
                     if (fileType != null) {
                         state = DispatcherState.Success(directFile.absolutePath, fileType, originalUri = resolvedUri)
@@ -188,7 +194,17 @@ fun ViewerDispatcherScreen(
         when (tool) {
             is ViewerTool.Navigate -> onNavigate(tool.route)
             is ViewerTool.NavigateImageTool -> onNavigateImageTool(tool.fileUri, tool.tab)
-            is ViewerTool.ExportPdf -> { /* handled by caller via SAF launcher */ }
+            is ViewerTool.ExportPdf -> {
+                // Was a silent no-op end-to-end. Route to the matching
+                // converter for the open file type (PPTX pre-selects its file).
+                val ft = (state as? DispatcherState.Success)?.fileType
+                when (ft) {
+                    FileType.DOCX, FileType.DOC_LEGACY -> onNavigate(Screen.DocToPdf.route)
+                    FileType.XLSX, FileType.XLS_LEGACY, FileType.CSV -> onNavigate(Screen.XlsToPdf.route)
+                    FileType.PPTX, FileType.PPT_LEGACY -> onNavigate(Screen.PptToPdf.createRoute(currentPath))
+                    else -> { /* PDF/TXT/IMAGE/ARCHIVE: nothing to export */ }
+                }
+            }
             else -> handleViewerToolAction(tool, currentPath, context, onNavigate, onNavigateImageTool, officeConverter)
         }
     }

@@ -53,6 +53,7 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
@@ -113,34 +114,36 @@ fun PdfViewerScreen(
 
     val state by viewModel.loadState.collectAsState()
     val lazyListState = rememberLazyListState()
+    val pageRatios by viewModel.pageRatios.collectAsState()
 
-    val searchQuery by viewModel.searchQuery.collectAsState()
-    val searchResults by viewModel.searchResults.collectAsState()
-    val currentMatchIndex by viewModel.currentMatchIndex.collectAsState()
-
-    // Search highlight state (with text position data)
+    // Single search system: the highlight search. (The legacy snippet search ran
+    // a second full scan per keystroke, had no positions, and its next/prev was
+    // dead code; the two systems raced each other on scroll and clearing.)
     val searchHighlightState by viewModel.searchHighlightState.collectAsState()
+    var searchTextInput by remember { mutableStateOf("") }
 
     // Text selection state
     var selectPageIndex by remember { mutableIntStateOf(-1) }
     var selectStartCharIndex by remember { mutableIntStateOf(-1) }
     var selectEndCharIndex by remember { mutableIntStateOf(-1) }
 
-    LaunchedEffect(currentMatchIndex, searchResults) {
-        val match = searchResults.getOrNull(currentMatchIndex)
-        if (match != null) {
-            lazyListState.animateScrollToItem(match.pageIndex)
+    // Scroll to the current match: page-granular plus an intra-page offset so
+    // moving between occurrences on the SAME page actually moves the viewport
+    // (previously every next/prev re-scrolled to the same page top — a no-op).
+    val configuration = LocalConfiguration.current
+    val densityForSearch = LocalDensity.current
+    LaunchedEffect(searchHighlightState.currentMatchIndex, searchHighlightState.query) {
+        val matches = searchHighlightState.matches
+        if (matches.isEmpty()) return@LaunchedEffect
+        val match = matches.getOrNull(searchHighlightState.currentMatchIndex) ?: return@LaunchedEffect
+        val topFrac = match.rects.minOfOrNull { it.top } ?: 0f
+        val ratio = pageRatios[match.pageIndex] ?: 0.707f
+        val pageWidthPx = with(densityForSearch) {
+            (configuration.screenWidthDp.dp - 32.dp).toPx()
         }
-    }
-
-    // Auto-scroll to search highlight match
-    LaunchedEffect(searchHighlightState.currentMatchIndex, searchHighlightState.matches) {
-        if (searchHighlightState.matches.isNotEmpty()) {
-            val match = searchHighlightState.matches.getOrNull(searchHighlightState.currentMatchIndex)
-            if (match != null) {
-                lazyListState.animateScrollToItem(match.pageIndex)
-            }
-        }
+        val estPageHeightPx = if (ratio > 0f) pageWidthPx / ratio else pageWidthPx
+        val offsetPx = (topFrac * estPageHeightPx).toInt().coerceAtLeast(0)
+        lazyListState.animateScrollToItem(match.pageIndex, offsetPx)
     }
 
     var searchExpanded by remember { mutableStateOf(false) }
@@ -189,14 +192,6 @@ fun PdfViewerScreen(
     var activeNoteText by remember { mutableStateOf("") }
     var activeNoteOffset by remember { mutableStateOf<DrawingPoint?>(null) }
     var activeNotePageIndex by remember { mutableStateOf(-1) }
-
-    // Scroll to match
-    LaunchedEffect(currentMatchIndex) {
-        if (currentMatchIndex >= 0 && currentMatchIndex < searchResults.size) {
-            val match = searchResults[currentMatchIndex]
-            lazyListState.animateScrollToItem(match.pageIndex)
-        }
-    }
 
     val currentPageIndex by remember {
         derivedStateOf {
@@ -258,16 +253,16 @@ fun PdfViewerScreen(
                         ) {
                             IconButton(onClick = {
                                 searchExpanded = false
-                                viewModel.setSearchQuery("")
+                                searchTextInput = ""
                                 viewModel.clearHighlightSearch()
                             }) {
                                 Icon(Icons.Default.Close, contentDescription = "Close search")
                             }
 
                             TextField(
-                                value = searchQuery,
+                                value = searchTextInput,
                                 onValueChange = {
-                                    viewModel.setSearchQuery(it)
+                                    searchTextInput = it
                                     viewModel.searchWithHighlights(it)
                                 },
                                 placeholder = { Text("Search text in PDF...") },
@@ -307,8 +302,22 @@ fun PdfViewerScreen(
                                 }
                             }
 
-                            if (searchQuery.isNotEmpty()) {
-                                IconButton(onClick = { viewModel.searchWithHighlights("") }) {
+                            if (!searchHighlightState.isLoading && searchTextInput.isNotEmpty() &&
+                                searchHighlightState.matches.isEmpty()
+                            ) {
+                                Text(
+                                    text = "No matches",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.padding(horizontal = 4.dp)
+                                )
+                            }
+
+                            if (searchTextInput.isNotEmpty()) {
+                                IconButton(onClick = {
+                                    searchTextInput = ""
+                                    viewModel.clearHighlightSearch()
+                                }) {
                                     Icon(Icons.Default.Clear, contentDescription = "Clear search")
                                 }
                             }
@@ -321,7 +330,10 @@ fun PdfViewerScreen(
                                 Text(
                                     text = when (val s = state) {
                                         is PdfLoadState.Success -> s.fileName
-                                        else -> "Loading PDF..."
+                                        is PdfLoadState.Error ->
+                                            s.fileName.takeIf { it.isNotBlank() } ?: "Couldn't open PDF"
+                                        is PdfLoadState.PasswordRequired -> s.fileName
+                                        is PdfLoadState.Loading -> "Loading PDF..."
                                     },
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.Bold,
@@ -408,7 +420,8 @@ fun PdfViewerScreen(
                                 var pageExtractedText by remember { mutableStateOf("") }
                                 LaunchedEffect(currentPageIndex, state) {
                                     if (state is PdfLoadState.Success) {
-                                        val textData = viewModel.getPageText(currentPageIndex)
+                                        // currentPageIndex is 1-based for display; getPageText is 0-based.
+                                        val textData = viewModel.getPageText((currentPageIndex - 1).coerceAtLeast(0))
                                         pageExtractedText = textData?.text ?: ""
                                     }
                                 }
@@ -774,7 +787,6 @@ fun PdfViewerScreen(
                             contentPadding = PaddingValues(top = 16.dp, bottom = 32.dp + extraBottomPadding)
                         ) {
                             items(count = currentState.pageCount, key = { it }) { pageIndex ->
-                                val isHighlighted = searchResults.getOrNull(currentMatchIndex)?.pageIndex == pageIndex
                                 val pageHighlightMatches = remember(searchHighlightState.matches, pageIndex) {
                                     searchHighlightState.matches.filter { it.pageIndex == pageIndex }
                                 }
@@ -793,8 +805,9 @@ fun PdfViewerScreen(
                                     InteractivePdfPageItem(
                                         pageIndex = pageIndex,
                                         viewModel = viewModel,
-                                        isCurrentMatch = searchResults.getOrNull(currentMatchIndex)?.pageIndex == pageIndex,
-                                        hasAnyMatch = searchResults.any { it.pageIndex == pageIndex },
+                                        aspectRatio = pageRatios[pageIndex] ?: 0.707f,
+                                        isCurrentMatch = currentMatchIndexOnPage >= 0,
+                                        hasAnyMatch = pageHighlightMatches.isNotEmpty(),
                                         annotationMode = annotationMode,
                                         selectedColor = selectedMarkerColor,
                                         selectedStrokeWidth = selectedStrokeWidth,
@@ -830,8 +843,21 @@ fun PdfViewerScreen(
                     }
                 }
                 is PdfLoadState.Error -> {
-                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Text(currentState.message, color = MaterialTheme.colorScheme.error)
+                    Box(
+                        modifier = Modifier.fillMaxSize().padding(32.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(
+                                currentState.message,
+                                color = MaterialTheme.colorScheme.error,
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                            Spacer(modifier = Modifier.height(16.dp))
+                            Button(onClick = { viewModel.loadPdf(fileUri) }) {
+                                Text("Retry")
+                            }
+                        }
                     }
                 }
             }
@@ -1023,6 +1049,7 @@ fun PdfViewerScreen(
 fun InteractivePdfPageItem(
     pageIndex: Int,
     viewModel: PdfViewerViewModel,
+    aspectRatio: Float,
     isCurrentMatch: Boolean,
     hasAnyMatch: Boolean,
     annotationMode: AnnotationMode,
@@ -1051,9 +1078,12 @@ fun InteractivePdfPageItem(
             val rendered = viewModel.renderPage(pageIndex)
             if (rendered != null) {
                 bitmap = rendered
+                renderError = false
             } else {
                 renderError = true
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             e.printStackTrace()
             renderError = true
@@ -1066,7 +1096,7 @@ fun InteractivePdfPageItem(
         }
     }
 
-    val aspectRatio = viewModel.getPageAspectRatio(pageIndex)
+
 
     fun distance(p1: DrawingPoint, p2: DrawingPoint): Float {
         val dx = p1.x - p2.x
@@ -1136,7 +1166,7 @@ fun InteractivePdfPageItem(
                         contentScale = ContentScale.Fit
                     )
 
-                    // Search Highlights Overlay
+                    // Search Highlights Overlay (rects are normalized 0..1 page coords)
                     if (pageHighlightMatches.isNotEmpty()) {
                         Canvas(modifier = Modifier.matchParentSize()) {
                             pageHighlightMatches.forEachIndexed { index, match ->
@@ -1145,13 +1175,11 @@ fun InteractivePdfPageItem(
                                 } else {
                                     Color.Yellow.copy(alpha = 0.4f)
                                 }
-                                val scaleX = pageSize.width.toFloat() / bitmap!!.width.toFloat()
-                                val scaleY = pageSize.height.toFloat() / bitmap!!.height.toFloat()
                                 match.rects.forEach { rect ->
                                     drawRect(
                                         color = color,
-                                        topLeft = Offset(rect.left * scaleX, rect.top * scaleY),
-                                        size = Size(rect.width() * scaleX, rect.height() * scaleY)
+                                        topLeft = Offset(rect.left * size.width, rect.top * size.height),
+                                        size = Size(rect.width() * size.width, rect.height() * size.height)
                                     )
                                 }
                             }

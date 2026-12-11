@@ -12,6 +12,8 @@ import com.karnadigital.omnisuite.core.model.RecentFile
 import com.karnadigital.omnisuite.core.repository.RecentFileRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -163,12 +165,18 @@ class XlsxViewerViewModel @Inject constructor(
     private val _currentMatchIndex = MutableStateFlow(-1)
     val currentMatchIndex: StateFlow<Int> = _currentMatchIndex.asStateFlow()
 
+    private var loadJob: Job? = null
+    private var searchJob: Job? = null
+
     /**
      * Safely reads XLSX/XLS/CSV content off the main thread using Apache POI, formatting
      * cell values properly, and updating Room DB logs.
      */
     fun loadExcelFile(filePath: String) {
-        viewModelScope.launch {
+        loadJob?.cancel()
+        _searchResults.value = emptyList()
+        _currentMatchIndex.value = -1
+        loadJob = viewModelScope.launch {
             _loadState.value = XlsxLoadState.Loading
             withContext(Dispatchers.IO) {
                 // Free previous workbook reference if any
@@ -341,6 +349,11 @@ class XlsxViewerViewModel @Inject constructor(
     }
 
     private fun parseWorkbook(wb: org.apache.poi.ss.usermodel.Workbook, rowLimitPerSheet: Int? = null): ExcelWorkbook {
+        // Truncation is a property of THIS parse. The progressive path parses
+        // with a 100-row limit first; the old code set the sticky field there
+        // and never cleared it on the full parse, so any sheet >150 rows made
+        // commitChanges refuse to save forever.
+        var truncatedThisParse = false
         val dataFormatter = org.apache.poi.ss.usermodel.DataFormatter()
         val evaluator = try { wb.creationHelper.createFormulaEvaluator() } catch (e: Exception) { null }
         val sheetList = mutableListOf<ExcelSheet>()
@@ -370,7 +383,7 @@ class XlsxViewerViewModel @Inject constructor(
             val totalRows = if (rowLimitPerSheet != null) minOf(totalRowsCapped, rowLimitPerSheet) else totalRowsCapped
 
             if (isTruncatedByLimits(lastRowNum + 1, maxCols + extraColsHere, totalRows, rowLimitPerSheet)) {
-                workbookIsTruncated = true
+                truncatedThisParse = true
             }
 
             // POI column width is in 1/256th character units; 1 char ≈ 7px at 96dpi ≈ 5.25dp
@@ -586,6 +599,7 @@ class XlsxViewerViewModel @Inject constructor(
                 images = images
             ))
         }
+        workbookIsTruncated = truncatedThisParse
         return ExcelWorkbook(sheetList)
     }
 
@@ -1038,9 +1052,13 @@ class XlsxViewerViewModel @Inject constructor(
         colIndex: Int,
         valueString: String,
         colorHex: String? = null,
-        isBold: Boolean = false,
-        isItalic: Boolean = false,
-        isUnderline: Boolean = false,
+        // Nullable formatting args: null means "preserve the cell's current
+        // formatting". Previously these defaulted to false/null and every
+        // value-only edit (formula bar, WebView cell edit) silently reset
+        // bold/italic/underline/text colour.
+        isBold: Boolean? = null,
+        isItalic: Boolean? = null,
+        isUnderline: Boolean? = null,
         textColorHex: String? = null,
         commentText: String? = null,
         dataFormat: String? = null
@@ -1109,10 +1127,19 @@ class XlsxViewerViewModel @Inject constructor(
         }
 
         // Font formatting (Bold, Italic, Underline, Text Color)
+        val existingFont = try {
+            cell.cellStyle?.fontIndexAsInt?.let { wb.getFontAt(it) }
+        } catch (_: Throwable) {
+            null
+        }
         val font = wb.createFont()
-        font.bold = isBold
-        font.italic = isItalic
-        font.underline = if (isUnderline) org.apache.poi.ss.usermodel.Font.U_SINGLE else org.apache.poi.ss.usermodel.Font.U_NONE
+        font.bold = isBold ?: existingFont?.bold ?: false
+        font.italic = isItalic ?: existingFont?.italic ?: false
+        font.underline = if (isUnderline ?: (existingFont?.underline != null && existingFont.underline != org.apache.poi.ss.usermodel.Font.U_NONE)) {
+            org.apache.poi.ss.usermodel.Font.U_SINGLE
+        } else {
+            org.apache.poi.ss.usermodel.Font.U_NONE
+        }
         if (textColorHex != null) {
             if (font is org.apache.poi.xssf.usermodel.XSSFFont) {
                 val colorBytes = byteArrayOf(
@@ -1130,6 +1157,11 @@ class XlsxViewerViewModel @Inject constructor(
                 val hssfColor = palette.findSimilarColor(r, g, b)
                 font.color = hssfColor?.index ?: org.apache.poi.hssf.util.HSSFColor.HSSFColorPredefined.BLACK.index
             }
+        } else if (font is org.apache.poi.xssf.usermodel.XSSFFont &&
+            existingFont is org.apache.poi.xssf.usermodel.XSSFFont
+        ) {
+            // Preserve existing text colour on value-only edits.
+            existingFont.xssfColor?.let { font.setColor(it) }
         }
         style.setFont(font)
 
@@ -1685,25 +1717,70 @@ class XlsxViewerViewModel @Inject constructor(
         }
     }
 
+    /**
+     * Searches the in-memory parsed workbook (display text + formulas).
+     * Previously this re-parsed the file on disk per keystroke with no
+     * debounce/cancellation: unsaved edits were unsearchable, edited-away
+     * text still matched, and a slow older query could overwrite a newer one.
+     */
     fun setSearchQuery(query: String) {
         _searchQuery.value = query
+        searchJob?.cancel()
         if (query.isBlank()) {
             _searchResults.value = emptyList()
             _currentMatchIndex.value = -1
             return
         }
-        viewModelScope.launch {
-            withContext(Dispatchers.IO) {
-                val path = activeFilePath ?: return@withContext
-                val results = DocumentSearchEngine.searchXlsx(path, query)
-                _searchResults.value = results
-                if (results.isNotEmpty()) {
-                    _currentMatchIndex.value = 0
-                } else {
-                    _currentMatchIndex.value = -1
+        searchJob = viewModelScope.launch {
+            delay(250)
+            val workbook = (_loadState.value as? XlsxLoadState.Success)?.workbook
+                ?: return@launch
+            val results = withContext(Dispatchers.Default) {
+                searchInModel(workbook, query)
+            }
+            if (_searchQuery.value != query) return@launch
+            _searchResults.value = results
+            _currentMatchIndex.value = if (results.isNotEmpty()) 0 else -1
+        }
+    }
+
+    fun refreshSearch() {
+        val q = _searchQuery.value
+        if (q.isNotBlank()) setSearchQuery(q)
+    }
+
+    private fun searchInModel(workbook: ExcelWorkbook, query: String): List<SearchResult> {
+        val results = mutableListOf<SearchResult>()
+        workbook.sheets.forEachIndexed { sheetIndex, sheet ->
+            sheet.rows.forEachIndexed { rowIndex, row ->
+                row.forEachIndexed { colIndex, cell ->
+                    if (!cell.isMergeAnchor) return@forEachIndexed
+                    val matchesText = cell.text.contains(query, ignoreCase = true)
+                    val matchesFormula = cell.formulaString?.contains(query, ignoreCase = true) == true
+                    if (matchesText || matchesFormula) {
+                        val colLetter = columnLetter(colIndex)
+                        results.add(
+                            SearchResult(
+                                pageIndex = sheetIndex,
+                                textSnippet = "[${sheet.name}] Cell $colLetter${rowIndex + 1}: ${cell.text}",
+                                extraData = "$rowIndex,$colIndex"
+                            )
+                        )
+                    }
                 }
             }
         }
+        return results
+    }
+
+    private fun columnLetter(colIndex: Int): String {
+        var temp = colIndex
+        val letter = StringBuilder()
+        while (temp >= 0) {
+            letter.insert(0, ('A'.toInt() + (temp % 26)).toChar())
+            temp = (temp / 26) - 1
+        }
+        return letter.toString()
     }
 
     fun nextMatch() {

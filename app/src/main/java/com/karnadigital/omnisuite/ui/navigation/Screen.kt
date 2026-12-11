@@ -91,7 +91,12 @@ sealed class Screen(val route: String) {
     /**
      * Standalone PowerPoint to PDF Converter Screen
      */
-    object PptToPdf : Screen("ppt_to_pdf")
+    object PptToPdf : Screen("ppt_to_pdf?fileUri={fileUri}") {
+        fun createRoute(fileUri: String? = null): String {
+            val encodedUri = fileUri?.let { android.net.Uri.encode(it) }
+            return "ppt_to_pdf?fileUri=${encodedUri ?: ""}"
+        }
+    }
 
     /**
      * Standalone Scanner to PDF Screen

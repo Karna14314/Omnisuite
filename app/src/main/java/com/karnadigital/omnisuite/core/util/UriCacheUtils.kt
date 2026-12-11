@@ -96,9 +96,14 @@ class UriCacheUtils @Inject constructor(
             val path = uri.path
             if (path != null) {
                 val file = File(path)
-                if (file.exists() && file.isFile) {
+                if (file.exists() && file.isFile && file.canRead()) {
                     return@withContext file
                 }
+                // Exists but unreadable (e.g. another app's file shared via a
+                // raw file:// VIEW intent): fall through to the stream-copy
+                // below, which may succeed via a grant. Returning the path
+                // blindly used to hand viewers an unopenable file (raw
+                // EACCES errors / blank screens downstream).
             }
         }
 

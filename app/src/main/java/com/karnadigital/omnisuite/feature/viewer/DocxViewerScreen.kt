@@ -48,10 +48,12 @@ import androidx.compose.foundation.Image
 import coil.compose.AsyncImage
 import android.annotation.SuppressLint
 import android.view.ViewGroup
+import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.ui.viewinterop.AndroidView
 
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -120,6 +122,45 @@ fun DocxViewerScreen(
     var exportedResultName by remember { mutableStateOf<String?>(null) }
     var exportedResultSize by remember { mutableLongStateOf(0L) }
     var activeWebView by remember { mutableStateOf<WebView?>(null) }
+    var webViewRenderFailed by remember(fileUri) { mutableStateOf(false) }
+    var showDiscardEditDialog by remember { mutableStateOf(false) }
+
+    fun enterEditMode() {
+        viewModel.beginEditSession()
+        isEditMode = true
+    }
+
+    // Cancel path: restores the pre-edit snapshot so the viewer never shows a
+    // mutated model / stale WebView payload after leaving the editor.
+    fun requestExitEditMode(discardConfirmed: Boolean = false) {
+        if (!discardConfirmed && viewModel.isEditSessionDirty()) {
+            showDiscardEditDialog = true
+            return
+        }
+        viewModel.cancelEditSession()
+        isEditMode = false
+    }
+
+    BackHandler(enabled = isEditMode) {
+        requestExitEditMode()
+    }
+
+    if (showDiscardEditDialog) {
+        AlertDialog(
+            onDismissRequest = { showDiscardEditDialog = false },
+            title = { Text("Discard changes?") },
+            text = { Text("You have unsaved edits. Exit without saving? The document will be restored to how it looked before editing.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    showDiscardEditDialog = false
+                    requestExitEditMode(discardConfirmed = true)
+                }) { Text("Discard") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDiscardEditDialog = false }) { Text("Keep editing") }
+            }
+        )
+    }
 
     val searchQuery by viewModel.searchQuery.collectAsState()
     val searchResults by viewModel.searchResults.collectAsState()
@@ -151,12 +192,18 @@ fun DocxViewerScreen(
         }
     )
 
-    // Scroll to active search match paragraph index
-    LaunchedEffect(currentMatchIndex) {
+    // Scroll to active search match (body-element index). Keyed on the results
+    // list too so a new query whose first match is also at index 0 re-scrolls.
+    LaunchedEffect(currentMatchIndex, searchResults) {
         if (currentMatchIndex >= 0 && currentMatchIndex < searchResults.size) {
             val match = searchResults[currentMatchIndex]
             lazyListState.animateScrollToItem(match.pageIndex)
         }
+    }
+
+    // Keep search results in sync with edits (results are computed from the model).
+    LaunchedEffect((state as? DocxLoadState.Success)?.document) {
+        if (searchQuery.isNotBlank()) viewModel.refreshSearch()
     }
 
     val exportPdfLauncher = rememberLauncherForActivityResult(
@@ -415,7 +462,7 @@ fun DocxViewerScreen(
                                         }
                                     }
                                 }
-                                IconButton(onClick = { isEditMode = !isEditMode }) {
+                                IconButton(onClick = { if (isEditMode) requestExitEditMode() else enterEditMode() }) {
                                     Icon(
                                         imageVector = if (isEditMode) Icons.Default.Close else Icons.Default.Edit,
                                         contentDescription = if (isEditMode) "Exit Edit Mode" else "Enter Edit Mode",
@@ -1055,7 +1102,7 @@ fun DocxViewerScreen(
                                             icon = Icons.Default.Close,
                                             title = "Exit Editor",
                                             subtitle = "Back to viewer",
-                                            onClick = { isEditMode = false }
+                                            onClick = { requestExitEditMode() }
                                         )
                                     }
                                 }
@@ -1087,7 +1134,7 @@ fun DocxViewerScreen(
                                 icon = Icons.Default.Edit,
                                 title = "Edit"
                             ) {
-                                isEditMode = true
+                                enterEditMode()
                             }
 
                             ViewerActionColumnButton(
@@ -1139,16 +1186,36 @@ fun DocxViewerScreen(
                     val document = currentState.document
                     if (document.elements.isEmpty() && currentState.docxBase64 == null) {
                         EmptyDocumentState()
-                    } else if (!isEditMode && currentState.docxBase64 != null) {
+                    } else if (!isEditMode && currentState.docxBase64 != null && !webViewRenderFailed) {
                         // High-fidelity WebView DOCX renderer using docx-preview.js (Print Layout / Reflow)
-                        key(currentState.docxBase64) {
+                        key(currentState.docxBase64.hashCode()) {
                             DocxWebView(
                                 docxBase64 = currentState.docxBase64,
                                 isPrintLayout = isPrintLayout,
                                 searchQuery = searchQuery,
                                 currentMatchIndex = currentMatchIndex,
+                                onRenderFailed = { webViewRenderFailed = true },
                                 modifier = Modifier.fillMaxSize(),
                                 onWebViewReady = { activeWebView = it }
+                            )
+                        }
+                    } else if (document.elements.isEmpty()) {
+                        // WebView failed and the native model has nothing — say so, don't blank.
+                        Column(
+                            modifier = Modifier.fillMaxSize().padding(32.dp),
+                            verticalArrangement = Arrangement.Center,
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Text(
+                                text = "This document could not be rendered.",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Text(
+                                text = "The file may be corrupted or uses unsupported features.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                     } else {
@@ -1204,10 +1271,16 @@ fun DocxViewerScreen(
                                                     )
                                                 } else {
                                                     val isHighlighted = searchResults.getOrNull(currentMatchIndex)?.pageIndex == index
+                                                    val currentRange = if (isHighlighted) {
+                                                        searchResults.getOrNull(currentMatchIndex)?.extraData
+                                                            ?.split(":")?.mapNotNull { it.toIntOrNull() }
+                                                            ?.let { parts -> if (parts.size == 3) parts[1]..(parts[2] - 1) else null }
+                                                    } else null
                                                     DocxParagraphItem(
                                                         paragraph = element.paragraph,
                                                         isHighlighted = isHighlighted,
                                                         searchQuery = searchQuery,
+                                                        currentMatchRange = currentRange,
                                                         isPrintLayout = false
                                                     )
                                                 }
@@ -1235,6 +1308,7 @@ fun DocxViewerScreen(
                                                     DocxTableItem(
                                                         table = element,
                                                         searchQuery = searchQuery,
+                                                        isCurrentElement = searchResults.getOrNull(currentMatchIndex)?.pageIndex == index,
                                                         isPrintLayout = false
                                                     )
                                                 }
@@ -1886,7 +1960,7 @@ fun DocxEditableTableItem(
 }
 
 @Composable
-fun DocxTableItem(table: DocxBodyElement.Table, searchQuery: String, isPrintLayout: Boolean = false) {
+fun DocxTableItem(table: DocxBodyElement.Table, searchQuery: String, isCurrentElement: Boolean = false, isPrintLayout: Boolean = false) {
     val tableScrollState = rememberScrollState()
     Card(
         modifier = Modifier
@@ -1936,7 +2010,7 @@ fun DocxTableItem(table: DocxBodyElement.Table, searchQuery: String, isPrintLayo
                             cell.paragraphs.forEach { para ->
                                 DocxParagraphItem(
                                     paragraph = para,
-                                    isHighlighted = false,
+                                    isHighlighted = isCurrentElement,
                                     searchQuery = searchQuery,
                                     isPrintLayout = isPrintLayout
                                 )
@@ -1952,7 +2026,8 @@ fun DocxTableItem(table: DocxBodyElement.Table, searchQuery: String, isPrintLayo
 private fun buildAnnotatedStringForRuns(
     runs: List<DocxRun>,
     searchQuery: String,
-    isPrintLayout: Boolean
+    isPrintLayout: Boolean,
+    currentMatchRange: IntRange? = null
 ): AnnotatedString {
     return buildAnnotatedString {
         runs.forEach { run ->
@@ -2002,6 +2077,17 @@ private fun buildAnnotatedStringForRuns(
                 addStyle(SpanStyle(background = Color.Yellow, color = Color.Black), idx, idx + searchQuery.length)
                 idx = fullText.indexOf(searchQuery, idx + searchQuery.length, ignoreCase = true)
             }
+            // Current match gets a distinct orange style on top of the yellow spans.
+            if (currentMatchRange != null) {
+                val s = currentMatchRange.first.coerceIn(0, fullText.length)
+                val e = (currentMatchRange.last + 1).coerceIn(s, fullText.length)
+                if (e > s) {
+                    addStyle(
+                        SpanStyle(background = Color(0xFFFF8C00), color = Color.Black),
+                        s, e
+                    )
+                }
+            }
         }
     }
 }
@@ -2011,6 +2097,7 @@ fun DocxParagraphItem(
     paragraph: DocxParagraph,
     isHighlighted: Boolean = false,
     searchQuery: String = "",
+    currentMatchRange: IntRange? = null,
     isPrintLayout: Boolean = false
 ) {
     val context = LocalContext.current
@@ -2115,8 +2202,8 @@ fun DocxParagraphItem(
                 }
             }
         } else {
-            val annotatedString = remember(paragraph, searchQuery, isPrintLayout) {
-                buildAnnotatedStringForRuns(paragraph.runs, searchQuery, isPrintLayout)
+            val annotatedString = remember(paragraph, searchQuery, currentMatchRange, isPrintLayout) {
+                buildAnnotatedStringForRuns(paragraph.runs, searchQuery, isPrintLayout, currentMatchRange)
             }
 
             val hasBullet = paragraph.bulletType != null
@@ -2314,14 +2401,17 @@ fun DocxWebView(
     searchQuery: String,
     currentMatchIndex: Int,
     modifier: Modifier = Modifier,
+    onRenderFailed: () -> Unit = {},
     onWebViewReady: (WebView) -> Unit = {}
 ) {
     var webViewInstance by remember { mutableStateOf<WebView?>(null) }
     var isPageLoaded by remember { mutableStateOf(false) }
 
-    // When layout mode changes (Print Layout vs Reflow) or docxBase64 is updated.
-    // Guard: huge Base64 payloads exceed the Binder/JS literal limit and crash —
-    // skip WebView render then (native Compose view still shows the document).
+    // Single render trigger: fires once when the asset page finishes loading,
+    // and again only when the payload or layout actually changes. Previously
+    // onPageFinished AND this effect both rendered, and the second call cleared
+    // the container while the first render was still parsing — intermittently
+    // leaving a blank WebView (worst after returning from edit mode).
     LaunchedEffect(docxBase64, isPrintLayout, isPageLoaded) {
         if (isPageLoaded && webViewInstance != null &&
             docxBase64.length < 8_000_000
@@ -2330,8 +2420,10 @@ fun DocxWebView(
         }
     }
 
-    // When search query changes
-    LaunchedEffect(searchQuery, isPageLoaded) {
+    // Absolute-index search sync: Kotlin is the source of truth for the current
+    // match. One call rebuilds highlights and activates exactly that index.
+    // (The old sign-of-delta heuristic desynced on every new query and wrap.)
+    LaunchedEffect(searchQuery, currentMatchIndex, isPageLoaded) {
         if (isPageLoaded && webViewInstance != null) {
             if (searchQuery.isBlank()) {
                 webViewInstance?.evaluateJavascript("clearHighlights()", null)
@@ -2341,21 +2433,10 @@ fun DocxWebView(
                     .replace("'", "\\'")
                     .replace("\n", " ")
                     .replace("\r", "")
-                webViewInstance?.evaluateJavascript("searchText('$escaped')", null)
+                webViewInstance?.evaluateJavascript(
+                    "searchText('$escaped', ${currentMatchIndex.coerceAtLeast(0)})", null
+                )
             }
-        }
-    }
-
-    // When match index changes (next / prev match)
-    var lastMatchIndex by remember { mutableIntStateOf(-1) }
-    LaunchedEffect(currentMatchIndex, isPageLoaded) {
-        if (isPageLoaded && webViewInstance != null && currentMatchIndex != lastMatchIndex) {
-            if (currentMatchIndex > lastMatchIndex) {
-                webViewInstance?.evaluateJavascript("nextMatch()", null)
-            } else if (currentMatchIndex < lastMatchIndex && currentMatchIndex >= 0) {
-                webViewInstance?.evaluateJavascript("prevMatch()", null)
-            }
-            lastMatchIndex = currentMatchIndex
         }
     }
 
@@ -2389,6 +2470,20 @@ fun DocxWebView(
                 setInitialScale(0)
                 setBackgroundColor(android.graphics.Color.TRANSPARENT)
 
+                // JS → Kotlin error bridge: render failures fall back to the
+                // native renderer instead of a blank/transparent WebView.
+                addJavascriptInterface(object {
+                    @JavascriptInterface
+                    fun onRenderError(message: String?) {
+                        post { onRenderFailed() }
+                    }
+
+                    @JavascriptInterface
+                    fun onRenderComplete(pageCount: Int) {
+                        // Render OK; nothing to do (kept for parity with the JS host).
+                    }
+                }, "AndroidBridge")
+
                 webViewClient = object : WebViewClient() {
                     override fun shouldOverrideUrlLoading(
                         view: WebView?,
@@ -2415,8 +2510,16 @@ fun DocxWebView(
                         isPageLoaded = true
                         webViewInstance = this@apply
                         onWebViewReady(this@apply)
-                        if (docxBase64.length < 8_000_000) {
-                            evaluateJavascript("renderDocxBase64('$docxBase64', $isPrintLayout)", null)
+                    }
+
+                    override fun onReceivedError(
+                        view: WebView?,
+                        request: android.webkit.WebResourceRequest?,
+                        error: android.webkit.WebResourceError?
+                    ) {
+                        super.onReceivedError(view, request, error)
+                        if (request?.isForMainFrame == true) {
+                            onRenderFailed()
                         }
                     }
                 }
@@ -2433,6 +2536,7 @@ fun DocxWebView(
         onRelease = { wv ->
             // Without this the WebView and its renderer process leaked on every open.
             wv.stopLoading()
+            wv.removeJavascriptInterface("AndroidBridge")
             wv.webViewClient = android.webkit.WebViewClient()
             (wv.parent as? ViewGroup)?.removeView(wv)
             wv.destroy()

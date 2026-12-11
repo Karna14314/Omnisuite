@@ -11,6 +11,8 @@ import com.karnadigital.omnisuite.core.model.RecentFile
 import com.karnadigital.omnisuite.core.repository.RecentFileRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -165,6 +167,40 @@ class DocxViewerViewModel @Inject constructor(
     private var activeLegacyDocument: org.apache.poi.hwpf.HWPFDocument? = null
     private var activeFilePath: String? = null
 
+    private var loadJob: Job? = null
+    private var searchJob: Job? = null
+
+    // Snapshot taken when an edit session starts so "Exit editor" (cancel) can
+    // restore the exact pre-edit document + view payload. Without this, exiting
+    // edit mode kept the mutated in-memory model while the WebView showed the
+    // original bytes, and re-entering the viewer after edits could land on a
+    // recreated WebView rendering stale/rejected payloads (blank screen).
+    private var editSnapshot: DocxLoadState.Success? = null
+
+    fun beginEditSession() {
+        val current = _loadState.value as? DocxLoadState.Success ?: return
+        if (editSnapshot == null) editSnapshot = current
+    }
+
+    fun isEditSessionDirty(): Boolean {
+        val snap = editSnapshot ?: return false
+        val current = _loadState.value as? DocxLoadState.Success ?: return false
+        return current.document != snap.document
+    }
+
+    fun cancelEditSession() {
+        val snap = editSnapshot ?: return
+        editSnapshot = null
+        undoStack.clear()
+        redoStack.clear()
+        _canUndo.value = false
+        _canRedo.value = false
+        lastTextEditTime = 0L
+        lastTableCellEditTime = 0L
+        _loadState.value = snap
+        refreshSearch()
+    }
+
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
 
@@ -234,7 +270,9 @@ class DocxViewerViewModel @Inject constructor(
      * translating typography run formats, and updating Room DB logs.
      */
     fun loadWordFile(filePath: String) {
-        viewModelScope.launch {
+        loadJob?.cancel()
+        editSnapshot = null
+        loadJob = viewModelScope.launch {
             _loadState.value = DocxLoadState.Loading
             withContext(Dispatchers.IO) {
                 // Free previous document reference if any
@@ -1351,12 +1389,17 @@ class DocxViewerViewModel @Inject constructor(
                         )
                     )
 
-                    // Re-encode Base64 so WebView instantly reflects edits when switching to View Mode
-                    val newBase64 = if (f.length() <= 15L * 1024L * 1024L) {
+                    // Re-encode Base64 so WebView instantly reflects edits when switching to View Mode.
+                    // MUST use the same ceiling as the initial load: anything above it is
+                    // refused by the WebView renderer, which previously produced a
+                    // permanently blank viewer for edited 6-15 MB documents.
+                    val newBase64 = if (f.length() <= DocxWebViewLimits.MAX_WEBVIEW_BASE64_BYTES) {
                         Base64.encodeToString(f.readBytes(), Base64.NO_WRAP)
-                    } else currentSuccess.docxBase64
+                    } else null
                     withContext(Dispatchers.Main) {
-                        _loadState.value = currentSuccess.copy(document = currentSuccess.document, docxBase64 = newBase64)
+                        val saved = currentSuccess.copy(document = currentSuccess.document, docxBase64 = newBase64)
+                        _loadState.value = saved
+                        editSnapshot = saved
                     }
 
                     _saveStatus.emit("Word document changes committed successfully!")
@@ -1473,29 +1516,70 @@ class DocxViewerViewModel @Inject constructor(
         }
     }
 
+    /**
+     * Searches the in-memory parsed model (body elements incl. table cells).
+     * Previously this re-opened and re-parsed the file on disk per keystroke,
+     * with no debounce/cancellation, and only counted top-level paragraphs —
+     * so the Kotlin counter disagreed with the WebView/JS highlight count and
+     * `pageIndex` (paragraph index) pointed at the wrong LazyColumn item
+     * whenever a table preceded the match.
+     * Result.pageIndex is now the body-element index; extraData is
+     * "elementIndex:charStart:charEnd" (paragraph-local) for native highlight.
+     */
     fun setSearchQuery(query: String) {
         _searchQuery.value = query
+        searchJob?.cancel()
         if (query.isBlank()) {
             _searchResults.value = emptyList()
             _currentMatchIndex.value = -1
             return
         }
-        viewModelScope.launch {
-            withContext(Dispatchers.IO) {
-                val path = activeFilePath ?: return@withContext
-                val results = if (path.endsWith(".doc", ignoreCase = true)) {
-                    DocumentSearchEngine.searchDoc(path, query)
-                } else {
-                    DocumentSearchEngine.searchDocx(path, query)
+        searchJob = viewModelScope.launch {
+            delay(250)
+            val document = (_loadState.value as? DocxLoadState.Success)?.document ?: return@launch
+            val results = withContext(Dispatchers.Default) {
+                searchInModel(document, query)
+            }
+            if (_searchQuery.value != query) return@launch
+            _searchResults.value = results
+            _currentMatchIndex.value = if (results.isNotEmpty()) 0 else -1
+        }
+    }
+
+    fun refreshSearch() {
+        val q = _searchQuery.value
+        if (q.isNotBlank()) setSearchQuery(q)
+    }
+
+    private fun searchInModel(document: DocxDocument, query: String): List<SearchResult> {
+        val results = mutableListOf<SearchResult>()
+        document.elements.forEachIndexed { elementIndex, element ->
+            fun scanParagraph(paragraph: DocxParagraph) {
+                val text = paragraph.fullText()
+                if (text.isEmpty()) return
+                for (pos in com.karnadigital.omnisuite.core.util.TextSearchUtils.findAllMatchIndices(text, query)) {
+                    val start = maxOf(0, pos - 25)
+                    val end = minOf(text.length, pos + query.length + 25)
+                    val snippet = (if (start > 0) "..." else "") +
+                        text.substring(start, end).replace('\n', ' ').trim() +
+                        (if (end < text.length) "..." else "")
+                    results.add(
+                        SearchResult(
+                            pageIndex = elementIndex,
+                            textSnippet = snippet,
+                            extraData = "$elementIndex:$pos:${pos + query.length}"
+                        )
+                    )
                 }
-                _searchResults.value = results
-                if (results.isNotEmpty()) {
-                    _currentMatchIndex.value = 0
-                } else {
-                    _currentMatchIndex.value = -1
+            }
+            when (element) {
+                is DocxBodyElement.Para -> scanParagraph(element.paragraph)
+                is DocxBodyElement.Table -> element.rows.forEach { row ->
+                    row.cells.forEach { cell -> cell.paragraphs.forEach { scanParagraph(it) } }
                 }
             }
         }
+        return results
     }
 
     fun nextMatch() {

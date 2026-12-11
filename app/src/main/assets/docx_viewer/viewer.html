@@ -314,12 +314,18 @@
                     document.getElementById('error').style.display = 'block';
                     document.getElementById('error').textContent = 'Render error: ' + err.message;
                     console.error('docx-preview render error:', err);
+                    if (window.AndroidBridge) {
+                        window.AndroidBridge.onRenderError(err.message);
+                    }
                 });
             } catch (e) {
                 document.getElementById('loading').style.display = 'none';
                 document.getElementById('error').style.display = 'block';
                 document.getElementById('error').textContent = 'Error: ' + e.message;
                 console.error('renderDocxBase64 error:', e);
+                if (window.AndroidBridge) {
+                    window.AndroidBridge.onRenderError(e.message);
+                }
             }
         }
 
@@ -335,7 +341,7 @@
          * Search for text and highlight all matches.
          * Returns the total number of matches found.
          */
-        function searchText(query) {
+        function searchText(query, activeIndex) {
             clearHighlights();
             if (!query || query.trim() === '') return 0;
 
@@ -391,9 +397,15 @@
             }
 
             if (currentHighlights.length > 0) {
-                currentHighlightIndex = 0;
-                currentHighlights[0].className = 'search-highlight-active';
-                currentHighlights[0].scrollIntoView({ behavior: 'smooth', block: 'center' });
+                // Kotlin drives the active index absolutely; clamp defensively
+                // because Kotlin counts model paragraphs while JS counts DOM
+                // text nodes (headers/tables included) — indexes can differ in
+                // count, so never index out of range.
+                var idx = (typeof activeIndex === 'number' && activeIndex >= 0 && activeIndex < currentHighlights.length)
+                    ? activeIndex : 0;
+                currentHighlightIndex = idx;
+                currentHighlights[idx].className = 'search-highlight-active';
+                currentHighlights[idx].scrollIntoView({ behavior: 'smooth', block: 'center' });
             }
 
             return matchCount;

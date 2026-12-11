@@ -26,6 +26,12 @@ object PptxSearchEngine {
                 }
                 slide.textShapes.forEach { shape ->
                     if (shape.fullText.isNotBlank()) {
+                        // The fallback title shape also lives in textShapes with
+                        // isTitle=true; it was already added above as "title",
+                        // so searching it again double-counted every title match.
+                        if (shape.isTitle && slide.title.fullText == shape.fullText) {
+                            return@forEach
+                        }
                         add(shape.id to shape.fullText)
                     }
                 }
@@ -44,7 +50,10 @@ object PptxSearchEngine {
                         SearchResult(
                             pageIndex = slideIndex,
                             textSnippet = "Slide ${slideIndex + 1} [$label]: $snippet",
-                            extraData = "$slideIndex"
+                            // slideIndex:label:charStart:charEnd — lets the viewer
+                            // highlight the exact occurrence and tell which shape
+                            // it belongs to (previously only the slide was known).
+                            extraData = "$slideIndex:$label:$pos:${pos + query.length}"
                         )
                     )
                 }

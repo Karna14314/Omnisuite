@@ -5,6 +5,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -16,12 +17,19 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -43,7 +51,7 @@ import java.io.File
 import java.nio.charset.Charset
 import java.nio.charset.StandardCharsets
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 fun TxtViewerScreen(
     fileUri: String,
@@ -56,29 +64,31 @@ fun TxtViewerScreen(
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
 
-    var textFieldValue by remember { mutableStateOf(TextFieldValue("")) }
-    var isInitialized by remember { mutableStateOf(false) }
+    // Saveable so rotation/process death no longer discards edits and UI state.
+    var textFieldValue by rememberSaveable(stateSaver = TextFieldValue.Saver) {
+        mutableStateOf(TextFieldValue(""))
+    }
     val loadState by viewModel.loadState.collectAsState()
+    val searchState by viewModel.searchState.collectAsState()
+    val detectedEncoding by viewModel.detectedEncoding.collectAsState()
 
-    var showSearch by remember { mutableStateOf(false) }
-    var searchQuery by remember { mutableStateOf("") }
-    var replaceQuery by remember { mutableStateOf("") }
-    var searchResults by remember { mutableStateOf<List<Int>>(emptyList()) }
-    var currentMatchIndex by remember { mutableIntStateOf(-1) }
-    var caseSensitive by remember { mutableStateOf(false) }
-    var showReplace by remember { mutableStateOf(false) }
+    var showSearch by rememberSaveable { mutableStateOf(false) }
+    var replaceQuery by rememberSaveable { mutableStateOf("") }
+    var showReplace by rememberSaveable { mutableStateOf(false) }
 
-    var showGoToLine by remember { mutableStateOf(false) }
-    var goToLineInput by remember { mutableStateOf("") }
+    var showGoToLine by rememberSaveable { mutableStateOf(false) }
+    var goToLineInput by rememberSaveable { mutableStateOf("") }
 
-    var showEncodingPicker by remember { mutableStateOf(false) }
-    var currentEncoding by remember { mutableStateOf("UTF-8") }
-    var detectedEncoding by remember { mutableStateOf<String?>(null) }
+    var showEncodingPicker by rememberSaveable { mutableStateOf(false) }
 
-    var fontSize by remember { mutableFloatStateOf(14f) }
-    var showLineNumbers by remember { mutableStateOf(true) }
-    var wordWrap by remember { mutableStateOf(false) }
-    var themeIndex by remember { mutableIntStateOf(0) }
+    var fontSize by rememberSaveable { mutableFloatStateOf(14f) }
+    var showLineNumbers by rememberSaveable { mutableStateOf(true) }
+    var wordWrap by rememberSaveable { mutableStateOf(false) }
+    var themeIndex by rememberSaveable { mutableIntStateOf(0) }
+
+    var textLayoutResult by remember { mutableStateOf<TextLayoutResult?>(null) }
+    val bringIntoViewRequester = remember { BringIntoViewRequester() }
+    var appliedNavKey by remember { mutableStateOf("") }
 
     val fileExtension = remember {
         val targetName = originalUri ?: fileUri
@@ -108,11 +118,36 @@ fun TxtViewerScreen(
         viewModel.loadTextFile(fileUri, originalUri)
     }
 
-    LaunchedEffect(loadState) {
-        if (loadState is TxtLoadState.Success && !isInitialized) {
-            val content = (loadState as TxtLoadState.Success).content
-            textFieldValue = TextFieldValue(content)
-            isInitialized = true
+    // Single source of truth is the ViewModel content: load, undo/redo and
+    // encoding reloads flow back into the field; typing flows into the VM so
+    // undo stacks, saves and search all operate on the same text.
+    val vmContent = (loadState as? TxtLoadState.Success)?.content
+    LaunchedEffect(vmContent) {
+        if (vmContent != null && vmContent != textFieldValue.text) {
+            val cursor = textFieldValue.selection.start.coerceIn(0, vmContent.length)
+            textFieldValue = TextFieldValue(vmContent, selection = TextRange(cursor))
+        }
+    }
+
+    LaunchedEffect(vmContent) {
+        if (vmContent != null && searchState.query.isNotBlank()) {
+            viewModel.refreshSearch()
+        }
+    }
+
+    fun onEditorValueChange(newValue: TextFieldValue) {
+        textFieldValue = newValue
+        viewModel.updateContent(newValue.text)
+    }
+
+    fun jumpToOffset(offset: Int) {
+        textFieldValue = textFieldValue.copy(selection = TextRange(offset))
+        scope.launch {
+            val layout = textLayoutResult ?: return@launch
+            try {
+                bringIntoViewRequester.bringIntoView(layout.getCursorRect(offset))
+            } catch (_: Exception) {
+            }
         }
     }
 
@@ -124,27 +159,6 @@ fun TxtViewerScreen(
                 snackbarHostState.showSnackbar("Failed to save changes")
             }
         }
-    }
-
-    fun performSearch(query: String, content: String) {
-        if (query.isEmpty()) {
-            searchResults = emptyList()
-            currentMatchIndex = -1
-            return
-        }
-        val matches = mutableListOf<Int>()
-        var idx = content.indexOf(query, 0, ignoreCase = true)
-        while (idx >= 0) {
-            matches.add(idx)
-            idx = content.indexOf(query, idx + query.length, ignoreCase = true)
-        }
-        searchResults = matches
-        currentMatchIndex = if (matches.isNotEmpty()) 0 else -1
-    }
-
-    fun replaceAll(query: String, replacement: String, content: String): String {
-        if (query.isEmpty()) return content
-        return content.replace(query, replacement, ignoreCase = true)
     }
 
     Scaffold(
@@ -163,41 +177,47 @@ fun TxtViewerScreen(
                         ) {
                             IconButton(onClick = {
                                 showSearch = false
-                                searchQuery = ""
-                                searchResults = emptyList()
-                                currentMatchIndex = -1
+                                viewModel.clearSearch()
                             }) {
                                 Icon(Icons.Default.Close, contentDescription = "Close search")
                             }
                             OutlinedTextField(
-                                value = searchQuery,
-                                onValueChange = {
-                                    searchQuery = it
-                                    performSearch(it, textFieldValue.text)
-                                },
+                                value = searchState.query,
+                                onValueChange = { viewModel.setSearchQuery(it) },
                                 placeholder = { Text("Search...") },
                                 modifier = Modifier.weight(1f),
                                 singleLine = true,
                                 textStyle = MaterialTheme.typography.bodyMedium
                             )
-                            if (searchResults.isNotEmpty()) {
+                            FilterChip(
+                                selected = searchState.caseSensitive,
+                                onClick = { viewModel.setCaseSensitive(!searchState.caseSensitive) },
+                                label = { Text("Aa", fontSize = 11.sp) }
+                            )
+                            if (searchState.isLoading) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp
+                                )
+                            } else if (searchState.matches.isNotEmpty()) {
                                 Text(
-                                    text = "${currentMatchIndex + 1}/${searchResults.size}",
+                                    text = "${searchState.currentIndex + 1}/${searchState.matches.size}",
                                     style = MaterialTheme.typography.bodySmall,
                                     modifier = Modifier.padding(horizontal = 4.dp)
                                 )
-                                IconButton(onClick = {
-                                    if (currentMatchIndex > 0) currentMatchIndex--
-                                    else currentMatchIndex = searchResults.size - 1
-                                }) {
+                                IconButton(onClick = { viewModel.prevMatch() }) {
                                     Icon(Icons.Default.KeyboardArrowUp, contentDescription = "Previous")
                                 }
-                                IconButton(onClick = {
-                                    if (currentMatchIndex < searchResults.size - 1) currentMatchIndex++
-                                    else currentMatchIndex = 0
-                                }) {
+                                IconButton(onClick = { viewModel.nextMatch() }) {
                                     Icon(Icons.Default.KeyboardArrowDown, contentDescription = "Next")
                                 }
+                            } else if (searchState.query.isNotEmpty()) {
+                                Text(
+                                    text = "No matches",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.padding(horizontal = 4.dp)
+                                )
                             }
                             IconButton(onClick = { showReplace = !showReplace }) {
                                 Icon(
@@ -221,12 +241,7 @@ fun TxtViewerScreen(
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
                                 TextButton(onClick = {
-                                    val newContent = replaceAll(searchQuery, replaceQuery, textFieldValue.text)
-                                    textFieldValue = TextFieldValue(
-                                        text = newContent,
-                                        selection = androidx.compose.ui.text.TextRange.Zero
-                                    )
-                                    performSearch(searchQuery, newContent)
+                                    viewModel.replaceAll(replaceQuery)
                                 }) {
                                     Text("All")
                                 }
@@ -272,7 +287,7 @@ fun TxtViewerScreen(
                             Icon(Icons.Default.Code, contentDescription = "Encoding")
                         }
                         IconButton(onClick = {
-                            viewModel.saveTextFile(textFieldValue.text, currentEncoding)
+                            viewModel.saveTextFile(textFieldValue.text)
                         }) {
                             Icon(Icons.Default.Save, contentDescription = "Save", tint = MaterialTheme.colorScheme.primary)
                         }
@@ -443,7 +458,7 @@ fun TxtViewerScreen(
                         FilterChip(
                             selected = false,
                             onClick = { showEncodingPicker = true },
-                            label = { Text(currentEncoding, fontSize = 11.sp) }
+                            label = { Text(detectedEncoding, fontSize = 11.sp) }
                         )
 
                         VerticalDivider(modifier = Modifier.height(24.dp).padding(horizontal = 4.dp))
@@ -472,9 +487,13 @@ fun TxtViewerScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        val lineCount = textFieldValue.text.count { it == '\n' } + 1
-                        val wordCount = if (textFieldValue.text.isBlank()) 0
-                        else textFieldValue.text.split(Regex("\\s+")).filter { it.isNotBlank() }.size
+                        val counts = remember(textFieldValue.text) {
+                            val w = if (textFieldValue.text.isBlank()) 0
+                            else textFieldValue.text.split(Regex("\\s+")).filter { it.isNotBlank() }.size
+                            (textFieldValue.text.count { it == '\n' } + 1) to w
+                        }
+                        val lineCount = counts.first
+                        val wordCount = counts.second
                         val charCount = textFieldValue.text.length
 
                         Text(
@@ -493,7 +512,7 @@ fun TxtViewerScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Text(
-                            text = currentEncoding,
+                            text = detectedEncoding,
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.primary,
                             fontWeight = FontWeight.Bold
@@ -530,7 +549,7 @@ fun TxtViewerScreen(
                     }
                 }
                 is TxtLoadState.Success -> {
-                    val lines = textFieldValue.text.split("\n")
+                    val lines = remember(textFieldValue.text) { textFieldValue.text.split("\n") }
                     val lineCountStr = lines.size.toString()
                     val gutterWidth = if (showLineNumbers) {
                         (lineCountStr.length * (fontSize * 0.6f) + 16f).dp
@@ -543,24 +562,59 @@ fun TxtViewerScreen(
                         lineHeight = (fontSize * 1.5f).sp
                     )
 
-                    val searchMatchOffset = if (currentMatchIndex in searchResults.indices) {
-                        searchResults[currentMatchIndex]
-                    } else -1
+                    val currentRange = searchState.matches.getOrNull(searchState.currentIndex)
+                    val navKey = "${searchState.query}#${searchState.currentIndex}"
 
-                    LaunchedEffect(searchMatchOffset) {
-                        if (searchMatchOffset >= 0) {
-                            val text = textFieldValue.text
-                            val lineNum = text.substring(0, searchMatchOffset).count { it == '\n' }
-                            val lineHeight = fontSize * 1.5f
-                            val targetScroll = ((lineNum - 5) * lineHeight).toInt().coerceAtLeast(0)
-                            verticalScrollState.animateScrollTo(targetScroll)
+                    // Move the viewport to the current match using the real text
+                    // layout (the old line-height arithmetic treated sp as px
+                    // and was wrong whenever lines wrapped).
+                    LaunchedEffect(navKey) {
+                        appliedNavKey = navKey
+                        val range = currentRange ?: return@LaunchedEffect
+                        val layout = textLayoutResult ?: return@LaunchedEffect
+                        try {
+                            bringIntoViewRequester.bringIntoView(
+                                layout.getCursorRect(range.first)
+                            )
+                        } catch (_: Exception) {
                         }
                     }
 
-                    val annotatedText = if (isCodeFile) {
-                        SyntaxHighlighter.highlight(textFieldValue.text, fileExtension)
-                    } else {
-                        androidx.compose.ui.text.AnnotatedString(textFieldValue.text)
+                    val baseAnnotated = remember(textFieldValue.text, isCodeFile, fileExtension) {
+                        if (isCodeFile) {
+                            SyntaxHighlighter.highlight(textFieldValue.text, fileExtension)
+                        } else {
+                            androidx.compose.ui.text.AnnotatedString(textFieldValue.text)
+                        }
+                    }
+
+                    // Rendered value: syntax spans (code files) + search spans.
+                    // Previously the annotated text was computed then discarded
+                    // because the field was bound to a plain TextFieldValue.
+                    val displayValue = remember(
+                        baseAnnotated, searchState.matches, searchState.currentIndex,
+                        appliedNavKey, textFieldValue.selection
+                    ) {
+                        val annotated = buildAnnotatedString {
+                            append(baseAnnotated)
+                            searchState.matches.forEachIndexed { i, r ->
+                                val bg = if (i == searchState.currentIndex) {
+                                    Color(0xFFFF8C00)
+                                } else {
+                                    Color.Yellow
+                                }
+                                addStyle(
+                                    SpanStyle(background = bg, color = Color.Black),
+                                    r.first, r.last + 1
+                                )
+                            }
+                        }
+                        val selection = if (appliedNavKey == navKey && currentRange != null) {
+                            TextRange(currentRange.first, currentRange.last + 1)
+                        } else {
+                            textFieldValue.selection
+                        }
+                        TextFieldValue(annotatedString = annotated, selection = selection)
                     }
 
                     val lineNumbersString = remember(lines.size) {
@@ -592,9 +646,10 @@ fun TxtViewerScreen(
                                         )
                                     }
                                     BasicTextField(
-                                        value = textFieldValue,
-                                        onValueChange = { textFieldValue = it },
-                                        modifier = Modifier.fillMaxWidth(),
+                                        value = displayValue,
+                                        onValueChange = { onEditorValueChange(it) },
+                                        onTextLayout = { textLayoutResult = it },
+                                        modifier = Modifier.fillMaxWidth().bringIntoViewRequester(bringIntoViewRequester),
                                         textStyle = textStyle,
                                         cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                                         decorationBox = { innerTextField ->
@@ -605,9 +660,10 @@ fun TxtViewerScreen(
                             } else {
                                 SelectionContainer {
                                     BasicTextField(
-                                        value = textFieldValue,
-                                        onValueChange = { textFieldValue = it },
-                                        modifier = Modifier.fillMaxWidth(),
+                                        value = displayValue,
+                                        onValueChange = { onEditorValueChange(it) },
+                                        onTextLayout = { textLayoutResult = it },
+                                        modifier = Modifier.fillMaxWidth().bringIntoViewRequester(bringIntoViewRequester),
                                         textStyle = textStyle,
                                         cursorBrush = SolidColor(MaterialTheme.colorScheme.primary)
                                     )
@@ -654,9 +710,10 @@ fun TxtViewerScreen(
                             ) {
                                 SelectionContainer {
                                     BasicTextField(
-                                        value = textFieldValue,
-                                        onValueChange = { textFieldValue = it },
-                                        modifier = Modifier.fillMaxWidth(),
+                                        value = displayValue,
+                                        onValueChange = { onEditorValueChange(it) },
+                                        onTextLayout = { textLayoutResult = it },
+                                        modifier = Modifier.fillMaxWidth().bringIntoViewRequester(bringIntoViewRequester),
                                         textStyle = textStyle,
                                         cursorBrush = SolidColor(MaterialTheme.colorScheme.primary)
                                     )
@@ -727,9 +784,7 @@ fun TxtViewerScreen(
                                         for (i in 0 until lineNum - 1) {
                                             offset += lines[i].length + 1
                                         }
-                                        textFieldValue = textFieldValue.copy(
-                                            selection = androidx.compose.ui.text.TextRange(offset)
-                                        )
+                                        jumpToOffset(offset)
                                         showGoToLine = false
                                     }
                                 }
@@ -753,9 +808,7 @@ fun TxtViewerScreen(
                                     for (i in 0 until lineNum - 1) {
                                         offset += lines[i].length + 1
                                     }
-                                    textFieldValue = textFieldValue.copy(
-                                        selection = androidx.compose.ui.text.TextRange(offset)
-                                    )
+                                    jumpToOffset(offset)
                                     showGoToLine = false
                                 }
                             }
@@ -783,7 +836,7 @@ fun TxtViewerScreen(
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier.padding(bottom = 8.dp)
                     )
-                    if (detectedEncoding != null) {
+                    if (detectedEncoding.isNotBlank()) {
                         Text(
                             text = "Detected: $detectedEncoding",
                             style = MaterialTheme.typography.bodySmall,
@@ -797,41 +850,17 @@ fun TxtViewerScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clickable {
-                                    currentEncoding = encoding
+                                    viewModel.reloadWithEncoding(encoding)
                                     showEncodingPicker = false
-                                    scope.launch {
-                                        withContext(Dispatchers.IO) {
-                                            val file = File(fileUri)
-                                            val charset = try {
-                                                Charset.forName(encoding)
-                                            } catch (e: Exception) {
-                                                StandardCharsets.UTF_8
-                                            }
-                                            val content = EncodingDetector.readTextWithEncoding(file, charset)
-                                            textFieldValue = TextFieldValue(content)
-                                        }
-                                    }
                                 }
                                 .padding(vertical = 12.dp, horizontal = 8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             RadioButton(
-                                selected = currentEncoding == encoding,
+                                selected = detectedEncoding == encoding,
                                 onClick = {
-                                    currentEncoding = encoding
+                                    viewModel.reloadWithEncoding(encoding)
                                     showEncodingPicker = false
-                                    scope.launch {
-                                        withContext(Dispatchers.IO) {
-                                            val file = File(fileUri)
-                                            val charset = try {
-                                                Charset.forName(encoding)
-                                            } catch (e: Exception) {
-                                                StandardCharsets.UTF_8
-                                            }
-                                            val content = EncodingDetector.readTextWithEncoding(file, charset)
-                                            textFieldValue = TextFieldValue(content)
-                                        }
-                                    }
                                 }
                             )
                             Spacer(modifier = Modifier.width(8.dp))
