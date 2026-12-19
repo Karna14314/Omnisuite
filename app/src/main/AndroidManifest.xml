@@ -70,52 +70,14 @@
                 <data android:mimeType="application/x-zip-compressed" />
             </intent-filter>
 
-            <!-- Intent filter to capture web URLs pointing to supported office documents and source files -->
-            <intent-filter android:label="Open with OmniSuite">
-                <action android:name="android.intent.action.VIEW" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <category android:name="android.intent.category.BROWSABLE" />
-                
-                <data android:scheme="http" />
-                <data android:scheme="https" />
-                
-                <data android:host="*" />
-                <data android:pathPattern=".*\\.pdf" />
-                <data android:pathPattern=".*\\.PDF" />
-                <data android:pathPattern=".*\\.docx" />
-                <data android:pathPattern=".*\\.DOCX" />
-                <data android:pathPattern=".*\\.xlsx" />
-                <data android:pathPattern=".*\\.XLSX" />
-                <data android:pathPattern=".*\\.pptx" />
-                <data android:pathPattern=".*\\.PPTX" />
-                <data android:pathPattern=".*\\.doc" />
-                <data android:pathPattern=".*\\.DOC" />
-                <data android:pathPattern=".*\\.xls" />
-                <data android:pathPattern=".*\\.XLS" />
-                <data android:pathPattern=".*\\.ppt" />
-                <data android:pathPattern=".*\\.PPT" />
-                <data android:pathPattern=".*\\.txt" />
-                <data android:pathPattern=".*\\.TXT" />
-                <data android:pathPattern=".*\\.csv" />
-                <data android:pathPattern=".*\\.CSV" />
-                <data android:pathPattern=".*\\.py" />
-                <data android:pathPattern=".*\\.kt" />
-                <data android:pathPattern=".*\\.java" />
-                <data android:pathPattern=".*\\.dart" />
-                <data android:pathPattern=".*\\.js" />
-                <data android:pathPattern=".*\\.ts" />
-                <data android:pathPattern=".*\\.cpp" />
-                <data android:pathPattern=".*\\.c" />
-                <data android:pathPattern=".*\\.h" />
-                <data android:pathPattern=".*\\.json" />
-                <data android:pathPattern=".*\\.xml" />
-                <data android:pathPattern=".*\\.html" />
-                <data android:pathPattern=".*\\.css" />
-                <data android:pathPattern=".*\\.sh" />
-                <data android:pathPattern=".*\\.md" />
-                <data android:pathPattern=".*\\.zip" />
-                <data android:pathPattern=".*\\.ZIP" />
-            </intent-filter>
+            <!--
+              Removed: http/https VIEW+BROWSABLE filter with host="*" and *.pdf/*.docx/... pathPatterns.
+              Play Console reported it as 70 failing App Links on 1 unverifiable domain ("*"):
+              App Links require a domain you own (autoVerify + assetlinks.json), and "*" can never
+              pass. The handler was also non-functional — UriCacheUtils rejects http/https schemes
+              (offline-only: content/file only), so web URLs never opened. Local/shared files still
+              open via the content/file filter above.
+            -->
         </activity>
 
         <provider
